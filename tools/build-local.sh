@@ -22,7 +22,11 @@ UX=$TOP/UniXNU
 CI=$TOP/UniXNU-ci
 MU=$TOP/Mu-Silicium
 SEED=${SALAMI_SEED_DIR:-$HOME/salami-backup/seed}
-WORK=$CI/out/salami/ios-27.0.1-24A446/salami_ios27
+# Build output lives outside ~/Documents: with iCloud "Desktop & Documents" the files there get extended attributes while they are
+# written, and codesign refuses the Metal plugin ("resource fork, Finder information, or similar detritus"). UNIXNU_OUT moves the whole
+# output root (tree, logs, runtime, payload); the IPSW extraction and the source feeds stay where they are and are linked.
+OUT=${SALAMI_OUT:-$HOME/salami-build/out}
+WORK=$OUT/salami/ios-27.0.1-24A446/salami_ios27
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'build-local: %s\n' "$*" >&2; exit 1; }
 
@@ -117,9 +121,23 @@ open(p, 'w').write(s.replace(old, new))
 PY
 fi
 
+say "output root $OUT"
+mkdir -p "$OUT"
+for d in ipsw feeds; do
+  if [ ! -e "$OUT/$d" ]; then mkdir -p "$CI/out/$d"; ln -s "$CI/out/$d" "$OUT/$d"; fi
+done
+export UNIXNU_OUT="$OUT"
+# aston scripts find the UniXNU checkout four levels above the tree, which only holds for out/ inside the checkout.
+export UNIXNU_ROOT="$CI"
+OLD="$CI/out/salami/ios-27.0.1-24A446/salami_ios27/runtime"
+
 say "platform seed and installation seed"
 [ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] || die "export UNIXNU_UNIQUE_CHIP_ID=<your platform seed> first"
 mkdir -p "$WORK/runtime"
+if [ ! -f "$WORK/runtime/data.dbr" ] && [ -f "$OLD/data.dbr" ]; then
+  cp "$OLD/data.dbr" "$WORK/runtime/"                      # the seed of the earlier builds under ~/Documents
+  [ -f "$OLD/inputs.json" ] && cp "$OLD/inputs.json" "$WORK/runtime/"
+fi
 if [ ! -f "$WORK/runtime/data.dbr" ]; then
   # The artifact may keep its runtime/ directory: take data.dbr wherever it is below $SEED. inputs.json (only a sha256
   # record of the seed) is optional; runtime.py binds the seed's Data UUID into the kernel configuration itself.

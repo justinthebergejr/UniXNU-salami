@@ -219,6 +219,12 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
+# salami experiment (2026-12-04): the profile's 2868 class (iPhone 16 Pro Max, 440x956 points) lays the status bar, safe areas and dock
+# out for a larger screen than the 360x804 points shown here (the status bar clock had no room beside the island, the dock sat low).
+# 2436 is the closest real geometry (iPhone X/XS/11 Pro, 375x812 points @3x, notch); island-notch-location 0 drops the island.
+# Remove both lines to return to the profile's values.
+artwork-device-subtype = 2436
+island-notch-location = 0
 
 [adt.defaults.u32]
 sleep-disabled = 1
