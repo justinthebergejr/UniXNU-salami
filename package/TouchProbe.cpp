@@ -561,6 +561,222 @@ bool startController(Session &s) {
     }
     return false;
 }
+
+// ---- salami (OnePlus 11): Synaptics S3908, TouchComm v1 over I2C ------------------------------------------------------------------
+// Wiring (degdag/tcmkbd hardware map, README "What carries over"): I2C address 0x4B on gpio44 SDA / gpio45 SCL, the pins of QUP1 SE4
+// used here as plain GPIOs (the serial engine is never switched on); reset gpio24, ATTN gpio25, AVDD gpio10, VCC ldob4 - the same
+// pins and rails as the S3910 path, so powerUp() and armTouchIrq() are shared. The command order and the report layout follow
+// hangkiki/hackios-xnu-kernel xnu/files/bsd/dev/martini_synaptics.c (OnePlus 9RT, the same S3908 on I2C 0x4B, APSL 2.0), measured on
+// that phone: exit deep sleep, the vendor touch report configuration, enable report 0x11; a touch report is a 31-byte gesture block
+// followed by 5 bytes per object (index | class << 4, x, y). This is an independent implementation against those facts.
+// Selected with sheng-touch-chip=3908 together with sheng-touch=4; stages 1 and 2 (QUP clocks, GENI) are skipped for it.
+unsigned gChip;
+constexpr uint8_t kTcmAddress = 0x4b;
+constexpr unsigned kTcmPayload = 512;
+struct Tcm {
+    uint8_t code = 0;
+    uint16_t length = 0;
+    uint8_t payload[kTcmPayload];
+    uint16_t maxX = 0, maxY = 0, configSize = 0;
+    int rcSleep = 99, rcInfo = 99, rcConfig = 99, rcEnable = 99;
+    uint8_t identify = 0, mode = 0;
+};
+Tcm gTcm;
+
+uintptr_t i2cPin(const Session &s, unsigned gpio) {return s.tlmmSpi.va + (gpio - TB_GPIO_SPI_MISO) * TB_GPIO_STRIDE;}
+// Open drain by hand: a released line is a GPIO input with the pull-up (cfg 3), a driven one an output at 0 (IN_OUT written first).
+void i2cLine(uintptr_t pin, bool high) {
+    if (!high) wr32(pin, 4, 0);
+    wr32(pin, 0, high ? 3u : (3u | 1u << 9));
+}
+bool i2cLevel(uintptr_t pin) {return rd32(pin, 4) & 1;}
+void i2cDelay() {ioDelayUs(nullptr, 3);}
+bool i2cClockHigh(uintptr_t scl) {
+    i2cLine(scl, true);
+    for (unsigned i = 0; i < 4000; ++i) {if (i2cLevel(scl)) return true; ioDelayUs(nullptr, 5);}   // clock stretching, 20 ms
+    return false;
+}
+bool i2cStart(uintptr_t sda, uintptr_t scl) {
+    i2cLine(sda, true);
+    if (!i2cClockHigh(scl)) return false;
+    i2cDelay();
+    if (!i2cLevel(sda)) {                                   // a slave holds SDA: clock it out (bus recovery), then retry once
+        for (unsigned k = 0; k < 9 && !i2cLevel(sda); ++k) {i2cLine(scl, false); i2cDelay(); i2cClockHigh(scl); i2cDelay();}
+        if (!i2cLevel(sda)) return false;
+    }
+    i2cLine(sda, false); i2cDelay();
+    i2cLine(scl, false); i2cDelay();
+    return true;
+}
+void i2cStop(uintptr_t sda, uintptr_t scl) {
+    i2cLine(sda, false); i2cDelay();
+    i2cClockHigh(scl); i2cDelay();
+    i2cLine(sda, true); i2cDelay();
+}
+bool i2cSend(uintptr_t sda, uintptr_t scl, uint8_t byte) {
+    for (int bit = 7; bit >= 0; --bit) {
+        i2cLine(sda, (byte >> bit) & 1); i2cDelay();
+        if (!i2cClockHigh(scl)) return false;
+        i2cDelay(); i2cLine(scl, false); i2cDelay();
+    }
+    i2cLine(sda, true); i2cDelay();
+    if (!i2cClockHigh(scl)) return false;
+    const bool ack = !i2cLevel(sda);
+    i2cDelay(); i2cLine(scl, false); i2cDelay();
+    return ack;
+}
+bool i2cReceive(uintptr_t sda, uintptr_t scl, uint8_t *byte, bool ack) {
+    uint8_t value = 0;
+    i2cLine(sda, true);
+    for (unsigned bit = 0; bit < 8; ++bit) {
+        if (!i2cClockHigh(scl)) return false;
+        value = static_cast<uint8_t>(value << 1 | (i2cLevel(sda) ? 1 : 0));
+        i2cDelay(); i2cLine(scl, false); i2cDelay();
+    }
+    i2cLine(sda, !ack); i2cDelay();
+    if (!i2cClockHigh(scl)) return false;
+    i2cDelay(); i2cLine(scl, false); i2cDelay();
+    i2cLine(sda, true);
+    *byte = value;
+    return true;
+}
+void i2cRing(Session &s, bool read, const uint8_t *data, size_t len, int rc) {
+    unsigned i = s.ringN++ % 6;
+    s.ringLen[i] = static_cast<uint32_t>(len) | (read ? 0x8000u : 0);
+    for (unsigned k = 0; k < 8; ++k) {s.ringTx[i][k] = (!read && k < len) ? data[k] : 0; s.ringRx[i][k] = (read && k < len && !rc) ? data[k] : 0;}
+    if (rc && !s.lastRc) {s.lastRc = rc; s.lastLen = static_cast<uint32_t>(len);}
+}
+// -6: no ACK for the address (nobody at 0x4B), -5: a later byte or the clock failed.
+int i2cRead(Session &s, uint8_t *buf, size_t len) {
+    const uintptr_t sda = i2cPin(s, TB_GPIO_SPI_MISO), scl = i2cPin(s, TB_GPIO_SPI_MOSI);
+    int rc = 0;
+    if (!i2cStart(sda, scl)) rc = -5;
+    else if (!i2cSend(sda, scl, kTcmAddress << 1 | 1)) rc = -6;
+    for (size_t i = 0; !rc && i < len; ++i) if (!i2cReceive(sda, scl, buf + i, i + 1 < len)) rc = -5;
+    i2cStop(sda, scl);
+    i2cRing(s, true, buf, len, rc);
+    return rc;
+}
+int i2cWrite(Session &s, const uint8_t *buf, size_t len) {
+    const uintptr_t sda = i2cPin(s, TB_GPIO_SPI_MISO), scl = i2cPin(s, TB_GPIO_SPI_MOSI);
+    int rc = 0;
+    if (!i2cStart(sda, scl)) rc = -5;
+    else if (!i2cSend(sda, scl, kTcmAddress << 1)) rc = -6;
+    for (size_t i = 0; !rc && i < len; ++i) if (!i2cSend(sda, scl, buf[i])) rc = -5;
+    i2cStop(sda, scl);
+    i2cRing(s, false, buf, len, rc);
+    return rc;
+}
+
+uint16_t tcmLe16(const uint8_t *p) {return static_cast<uint16_t>(p[0] | p[1] << 8);}
+// One message: a 64-byte read holds the header (0xA5, code, length), the start of the payload and the 0x5A end; a longer payload is
+// completed with continued reads, each starting 0xA5 0x03. Returns 0 with code 0 when the controller has nothing queued.
+int tcmMessage(Session &s) {
+    uint8_t chunk[64];
+    gTcm.code = 0; gTcm.length = 0;
+    int rc = i2cRead(s, chunk, sizeof chunk);
+    if (rc) return rc;
+    if (chunk[0] != 0xa5) return 0;
+    gTcm.code = chunk[1];
+    const unsigned length = tcmLe16(chunk + 2);
+    if (length > kTcmPayload) {s.tc.stage = "length"; s.tc.detail = length; return -90;}
+    gTcm.length = static_cast<uint16_t>(length);
+    unsigned have = length < sizeof chunk - 4 ? length : sizeof chunk - 4;
+    memcpy(gTcm.payload, chunk + 4, have);
+    while (have < length) {
+        uint8_t body[64];
+        unsigned part = length - have;
+        if (part > sizeof body - 3) part = sizeof body - 3;
+        rc = i2cRead(s, body, part + 2);
+        if (rc) return rc;
+        if (body[0] != 0xa5 || body[1] != 0x03) {s.tc.stage = "continued"; s.tc.detail = tcmLe16(body); return -71;}
+        memcpy(gTcm.payload + have, body + 2, part);
+        have += part;
+    }
+    return 0;
+}
+// A command and its status answer (codes below 0x10); reports that arrive meanwhile are skipped. 0 = OK, else the status or an error.
+int tcmCommand(Session &s, uint8_t command, const uint8_t *data, unsigned length) {
+    uint8_t out[3 + 160];
+    if (length > sizeof out - 3) return -90;
+    out[0] = command; out[1] = static_cast<uint8_t>(length); out[2] = static_cast<uint8_t>(length >> 8);
+    if (length) memcpy(out + 3, data, length);
+    s.tc.command = command; s.tc.stage = "command";
+    int rc = i2cWrite(s, out, 3 + length);
+    if (rc) return rc;
+    for (unsigned n = 0; n < 60; ++n) {
+        IOSleep(5);
+        rc = tcmMessage(s);
+        if (rc) return rc;
+        s.tc.code = gTcm.code;
+        if (!gTcm.code || gTcm.code >= 0x10) continue;      // nothing yet, or a report
+        return gTcm.code == 0x01 ? 0 : gTcm.code;
+    }
+    return -110;
+}
+bool startS3908(Session &s) {
+    mark(s, 7);
+    s.tc.version = 1;
+    // After reset the controller queues its identify report (0x10): mode 1 is the application firmware.
+    for (unsigned n = 0; n < 20; ++n) {
+        const int rc = tcmMessage(s);
+        if (rc == -6) {s.tc.stage = "no ACK at 0x4B"; native_touch_s3910[5] = static_cast<uint32_t>(rc); fail(7, rc); return false;}
+        if (!rc && gTcm.code == 0x10) {gTcm.identify = 1; if (gTcm.length >= 2) gTcm.mode = gTcm.payload[1]; break;}
+        IOSleep(10);
+    }
+    s.tc.mode = gTcm.mode;
+    gTcm.rcSleep = tcmCommand(s, 0x2d, nullptr, 0);         // exit deep sleep
+    IOSleep(50);
+    gTcm.rcInfo = tcmCommand(s, 0x20, nullptr, 0);          // GET_APPLICATION_INFO: config size at 12, maxima at 32 and 34
+    if (!gTcm.rcInfo && gTcm.length >= 36) {
+        gTcm.configSize = tcmLe16(gTcm.payload + 12);
+        gTcm.maxX = tcmLe16(gTcm.payload + 32);
+        gTcm.maxY = tcmLe16(gTcm.payload + 34);
+    }
+    s.tc.max_x = gTcm.maxX; s.tc.max_y = gTcm.maxY;
+    native_touch_s3910[7] = static_cast<uint32_t>(gTcm.maxX) << 16 | gTcm.maxY;
+    // The vendor report layout (martini): gesture block, then per object index | class << 4, x, y. A firmware that refuses the
+    // command keeps its own layout; the result is logged either way.
+    static const uint8_t vendor[] = {0x10, 0x08, 0xc6, 0x30, 0xc7, 0xc0, 0x01, 0x06, 0x04, 0x07, 0x04, 0x08, 0x10, 0x09, 0x10, 0x03, 0x00};
+    uint8_t config[128] = {};
+    memcpy(config, vendor, sizeof vendor);
+    unsigned size = gTcm.configSize && gTcm.configSize <= sizeof config ? gTcm.configSize : sizeof config;
+    gTcm.rcConfig = tcmCommand(s, 0x26, config, size);
+    IOSleep(80);
+    const uint8_t touchReport = 0x11;
+    gTcm.rcEnable = tcmCommand(s, 0x05, &touchReport, 1);
+    s.tc.stage = "S3908 ready";
+    s.tc.detail = static_cast<uint32_t>(gTcm.rcSleep & 0xff) << 24 | static_cast<uint32_t>(gTcm.rcInfo & 0xff) << 16 |
+        static_cast<uint32_t>(gTcm.rcConfig & 0xff) << 8 | static_cast<uint32_t>(gTcm.rcEnable & 0xff);
+    if (!gTcm.maxX || !gTcm.maxY) {s.tc.stage = "no limits"; fail(7, -71); return false;}
+    s.tc.ready = 1;
+    return true;
+}
+// 1 = a touch report decoded into `frame`, 0 = nothing or another message, negative = failure (-104: the controller restarted).
+int pollS3908(Session &s, struct s3910_frame &frame) {
+    const int rc = tcmMessage(s);
+    if (rc) return rc;
+    s.tc.code = gTcm.code;
+    if (gTcm.code == 0x10) {s.tc.ready = 0; s.tc.stage = "restart"; return -104;}
+    if (gTcm.code != 0x11) return 0;
+    memset(&frame, 0, sizeof frame);
+    constexpr unsigned base = 31;
+    if (gTcm.length >= base + 5) {
+        const unsigned objects = (gTcm.length - base) / 5;
+        for (unsigned i = 0; i < objects; ++i) {
+            const uint8_t *o = gTcm.payload + base + 5 * i;
+            const unsigned index = o[0] & 0x0f, cls = o[0] >> 4;
+            if (index >= S3910_CONTACTS || !cls) continue;
+            uint32_t x = tcmLe16(o + 1), y = tcmLe16(o + 3);
+            if (x > gTcm.maxX) x = gTcm.maxX;
+            if (y > gTcm.maxY) y = gTcm.maxY;
+            frame.contact[index].active = 1;
+            frame.contact[index].x = static_cast<uint16_t>(x * 32767u / gTcm.maxX);
+            frame.contact[index].y = static_cast<uint16_t>(y * 32767u / gTcm.maxY);
+        }
+    }
+    return 1;
+}
 }  // namespace
 
 // The ATTN interrupt (GPIO 25): registers per pin at TLMM + 0x1000 * pin as pinctrl-msm.c defines them: +0x4 IN_OUT (bit 0 the level),
@@ -601,6 +817,74 @@ static bool armTouchIrq(Session &s) {
     return true;
 }
 
+// The S3908 row on the diagnostic page (BootLog): identify, command results (0 = OK), controller maxima and the I2C ring's last transfer.
+static void s3908Row(const Session &s) {
+    unsigned i = (s.ringN + 5) % 6;
+    snprintf(native_touch_trace[3], sizeof native_touch_trace[3],
+        "TCH S3908 id%u m%u sleep%d info%d cfg%d en%d max%ux%u cs%u i2c%d last%s%u %02x%02x%02x%02x",
+        gTcm.identify, gTcm.mode, gTcm.rcSleep, gTcm.rcInfo, gTcm.rcConfig, gTcm.rcEnable, gTcm.maxX, gTcm.maxY, gTcm.configSize,
+        s.lastRc, (s.ringLen[i] & 0x8000) ? "rd" : "wr", s.ringLen[i] & 0x7fff,
+        (s.ringLen[i] & 0x8000) ? s.ringRx[i][0] : s.ringTx[i][0], (s.ringLen[i] & 0x8000) ? s.ringRx[i][1] : s.ringTx[i][1],
+        (s.ringLen[i] & 0x8000) ? s.ringRx[i][2] : s.ringTx[i][2], (s.ringLen[i] & 0x8000) ? s.ringRx[i][3] : s.ringTx[i][3]);
+}
+static void s3908Rows(const Session &s) {rows(s); s3908Row(s);}
+
+static void s3908Loop(Session &s, unsigned stage) {
+    if (stage < 3) return;
+    if (!powerUp(s) || !startS3908(s)) {s3908Rows(s); return;}
+    native_touch_stage_done = 3;
+    s3908Rows(s);
+    if (stage < 4) return;
+    mark(s, 11);
+    unsigned pollOnly = 0;
+    PE_parse_boot_argn("sheng-touch-poll", &pollOnly, sizeof pollOnly);
+    const bool irqArmed = !pollOnly && armTouchIrq(s);
+    uint32_t seen = gTouchIrqEvents, lastReport = touchMs();
+    bool down = false;
+    unsigned rowTick = 0, failures = 0;
+    for (;;) {
+        native_touch_loop_step = 1;
+        if (irqArmed && !down) {
+            assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, 100, kMillisecondScale);
+            if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+            else thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(8);
+        }
+        seen = gTouchIrqEvents;
+        for (unsigned n = 0; n < 32 && !(rd32(s.tlmmIrq.va, 4) & 1); ++n) {   // ATTN low: a message is queued
+            native_touch_loop_step = 2;
+            struct s3910_frame frame;
+            const int rc = pollS3908(s, frame);
+            native_touch_s3910[0] = native_touch_s3910[0] + 1;
+            if (rc == 1) {
+                native_touch_loop_step = 3;
+                native_touch_s3910[1] = native_touch_s3910[1] + 1;
+                native_touch_frames = native_touch_frames + 1;
+                native_touch_valid = native_touch_valid + 1;
+                publish(frame);
+                down = native_touch_count != 0;
+                failures = 0;
+                lastReport = touchMs();
+                continue;
+            }
+            if (rc == 0) {native_touch_s3910[2] = native_touch_s3910[2] + 1; continue;}
+            native_touch_s3910[5] = static_cast<uint32_t>(rc);
+            if (down) {releaseAll(); down = false;}
+            if (rc == -104 && startS3908(s)) {native_touch_s3910[3] = native_touch_s3910[3] + 1; break;}
+            native_touch_s3910[4] = native_touch_s3910[4] + 1;
+            ++failures;
+            IOSleep(20);
+            break;
+        }
+        // martini: the controller can go quiet with a contact still listed; lift it after 150 ms without a report.
+        if (down && touchMs() - lastReport > 150) {releaseAll(); down = false;}
+        if (failures >= 20) {fail(11, static_cast<int>(native_touch_s3910[5])); break;}
+        if ((++rowTick & 63) == 0) s3908Rows(s);
+    }
+    s3908Rows(s);
+}
+
 static void touchThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-touch");
     Session *s = static_cast<Session *>(IOMallocType(Session));
@@ -612,10 +896,12 @@ static void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("sheng-touch-hz", &hz, sizeof hz);
     if (hz < 100000 || hz > TB_SPI_MAX_HZ) hz = TB_SPI_DEFAULT_HZ;
     PE_parse_boot_argn("sheng-touch-flip", &gFlip, sizeof gFlip);
+    PE_parse_boot_argn("sheng-touch-chip", &gChip, sizeof gChip);
     do {
         if (!snapshot(*s)) break;
         native_touch_stage_done = 1;
         rows(*s);
+        if (gChip == 3908) {s3908Loop(*s, stage); break;}   // salami: bit-banged I2C, no QUP clocks or GENI
         if (stage < 2) break;
         if (!enable(*s)) break;
         native_touch_stage_done = 2;

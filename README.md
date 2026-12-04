@@ -9,7 +9,7 @@ board with the Adreno 740 Metal driver). Like aston, the package keeps the refer
 and aston's own source names (`aston-*`, `Aston*.c`), because the shared scripts and drivers address them by those names.
 aston's own README is kept as `README-aston.md`.
 
-**Status: milestone 1 reached (2026-12-04): iOS 27.0.1 boots to the lock screen on this CPH2451 (CPU display path, no touch, no GPU).** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
+**Status: milestones 1, 2 and 3 reached (2026-12-04): iOS 27.0.1 runs on this CPH2451 with touch (S3908), the Adreno 740 GPU and Metal, the buttons and persistent Data; no Wi-Fi, audio, battery or brightness yet.** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
 personal on the phone.
 
 ## What carries over from aston, and what doesn't
@@ -133,6 +133,14 @@ The steps above are the scaffold's plan; the boot that reached the lock screen d
   `./unixnu build userdata --object OS.vroot=... --object SystemOS.vroot=... --object Payload=<payload.img>` (16.56 GB).
   Write it from recovery with `tools/rec.sh` first, never with the `fastboot flash userdata` line the build prints.
   After a kernel rebuild only the manifest (MiB 0) and the tail from MiB 15495 change.
+- **GPU.** This phone's ZAP is `/vendor/firmware/a740_zap.mbn` (12088 bytes, sha256 d099257a…): `adb pull` it to
+  `.cache/firmware/aston-gpu/qcom/sm8550/aston/a740_zap.mbn` (pinned in `scripts/data/aston-gpu-inputs.json`). aston's seven GPU
+  arguments and `gpu_addon = true` are in `board.toml`; the stock iOS wallpaper and the glass clock render with them.
+- **Touch.** The S3908 runs on bit-banged I2C over gpio44/45 (`sheng-touch-chip=3908` in `package/TouchProbe.cpp`), with aston's power,
+  ATTN interrupt and HID path. The command order and report layout come from hangkiki/hackios-xnu-kernel `martini_synaptics.c`
+  (OnePlus 9RT, the same S3908, APSL 2.0); the implementation is independent. `log-input=1` adds the `TCH S3908` row to the log.
+- **Local build.** `tools/build-local.sh` clears the extended attributes that macOS puts on files under `~/Documents`, which `codesign`
+  otherwise refuses ("resource fork, Finder information, or similar detritus").
 - **First boot.** Pick *Install and boot* > *Erase Data, skip Hello, boot*: the Data store window is blank on a new install, and
   RamBlock refuses a 14 GiB Data volume until the store is made.
 
@@ -141,7 +149,7 @@ The steps above are the scaffold's plan; the boot that reached the lock screen d
 | # | Goal | Work |
 | --- | --- | --- |
 | 1 | SpringBoard, no touch | This scaffold + your partition numbers |
-| 2 | Touch | GENI I2C on QUP1 SE4 (aston's `AstonGaugeBus.c` drives the same engine type on QUP2 SE0) + a TouchComm v1 layer for the S3908 (`A5 code len payload`; IDENTIFY 0x10, GET_APPLICATION_INFO 0x20, ENABLE_REPORT 0x05, reports 0x11) |
+| 2 | Touch (done, bit-banged I2C) | GENI I2C on QUP1 SE4 (aston's `AstonGaugeBus.c` drives the same engine type on QUP2 SE0) + a TouchComm v1 layer for the S3908 (`A5 code len payload`; IDENTIFY 0x10, GET_APPLICATION_INFO 0x20, ENABLE_REPORT 0x05, reports 0x11) |
 | 3 | GPU and Metal | This phone's `a740_zap.mbn` (step 1) as the `ASTON_A740_ZAP_B64` secret, then aston's GPU arguments back in `board.toml` |
 | 4 | Brightness | DCS for this unit's panel (AMB670YF08 or AA536) |
 | 5 | Battery, Wi-Fi | Measure this board's fuel gauge and WCN7850 wiring |

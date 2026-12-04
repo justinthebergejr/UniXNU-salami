@@ -143,7 +143,13 @@ kernel_args = [
   # Keys: power on PMK8550 PON and volume on PM8550 GPIO, the same PMICs as aston. Volume up/down may be swapped against aston;
   # sheng-buttons-swap=0 restores the reference order.
   "sheng-buttons=1", "sheng-log=1",
-  "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-edge=1", "sheng-data-persist=2", "sheng-cpufreq=4",
+  "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-edge=1", "sheng-data-persist=2",
+  # salami milestone 3: aston's GPU arguments (this phone's ZAP pinned in scripts/data/aston-gpu-inputs.json).
+  # salami bring-up: BootLog rows of the sys and power groups (GPU, CPU, storage state) in the log at the end of unixnu.
+  "log-sys=1", "log-power=1", "log-input=1",
+  # salami milestone 2: S3908 on bit-banged I2C (package/TouchProbe.cpp, sheng-touch-chip=3908); contacts go to ShengHidInput.
+  "sheng-touch=4", "sheng-touch-chip=3908", "sheng-touch-hid=1",
+  "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1", "sheng-cpufreq=4",
   "sheng-cpufreq-boost-ms=80", "sheng-cpufreq-frame-ms=0",
   "no-lc=1", "vsync=60", "vsync-fixed=1", "sheng-disable-watchdogd=1", "sheng-lite=1",
 ]
@@ -161,7 +167,7 @@ trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,A
 # The iPadOS 27 wallpaper overlays name iPad paths; iOS has none yet.
 wallpapers = []
 # The Metal plugin (Turnip and metal2vulkan) in the GPU addon, without wallpapers.
-gpu_addon = false   # salami: on once the phone's ZAP image is in (milestone 3)
+gpu_addon = true    # salami: on with the phone's own ZAP image (2026-12-04)
 # Owner overlays of sealed system files, made from the OS image into the GPU addon (unixnu-patches/0003): configd's InterfaceNamer
 # with short wait timeouts, which the kernel mounts over its bundle (patches/xnu-12377/aston-interface-namer-overlay.patch).
 overlay_tool = "scripts/aston-runtime-overlays.py"

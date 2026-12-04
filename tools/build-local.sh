@@ -86,6 +86,37 @@ if [ ! -f "$CI/.salami-prepared" ]; then
 fi
 [ "${1:-}" = "--setup" ] && { say "setup done: $CI"; exit 0; }
 
+# Local macOS only: files under ~/Documents carry extended attributes that codesign refuses ("resource fork, Finder information, or
+# similar detritus not allowed"); clear them on the Metal plugin bundle before it is signed. CI runners never need this.
+f="$CI/scripts/build-adreno-metal-plugin.py"
+if ! grep -q "'xattr', '-cr'" "$f"; then
+  python3 - "$f" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.NativeAdrenoMetal',"
+assert s.count(old) == 1
+open(p, 'w').write(s.replace(old, "subprocess.run(['xattr', '-cr', bundle], check=True)\n" + old))
+PY
+fi
+
+f="$CI/scripts/build-boot-runtime.py"
+if ! grep -q "detritus" "$f"; then
+  python3 - "$f" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "def run(*command, **kwargs):\n    subprocess.run([str(part) for part in command], check=True, **kwargs)\n"
+new = ("def run(*command, **kwargs):\n"
+       "    # Local macOS build: clear the extended attributes codesign refuses as detritus on every path it is given.\n"
+       "    if command and str(command[0]) == 'codesign':\n"
+       "        for part in command[1:]:\n"
+       "            if not str(part).startswith('-') and Path(str(part)).exists():\n"
+       "                subprocess.run(['xattr', '-cr', str(part)], check=False)\n"
+       "    subprocess.run([str(part) for part in command], check=True, **kwargs)\n")
+assert s.count(old) == 1
+open(p, 'w').write(s.replace(old, new))
+PY
+fi
+
 say "platform seed and installation seed"
 [ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] || die "export UNIXNU_UNIQUE_CHIP_ID=<your platform seed> first"
 mkdir -p "$WORK/runtime"

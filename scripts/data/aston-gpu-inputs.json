@@ -1,11 +1,11 @@
 {
-  "comment": "salami (OnePlus 11): no ZAP pin yet. The pin below was the OnePlus Ace 3's (aston) own image and cannot run here: the ZAP shader is signed by the phone maker and authenticated by TrustZone. With sha256 null scripts/build-adreno740-kits.py embeds an empty ZAP image and the GPU stops at its ZAP step (milestone 3 fills this from salami's vendor firmware). Aston's former pin: 12088 bytes, sha256 39dad2d75b234c2664a3d8435d32debc50c933825056e6badf40eb409e8a8bbb.",
+  "comment": "salami (OnePlus 11 CPH2451): the phone's own A740 ZAP shader, signed by the phone maker and authenticated by TrustZone. The key keeps aston's path name because scripts/build-adreno740-kits.py reads it there; the file stays under .cache/firmware/aston-gpu and never enters the repository.",
   "firmware": {
     "files": {
       "qcom/sm8550/aston/a740_zap.mbn": {
-        "bytes": null,
-        "sha256": null,
-        "source": "salami: not collected yet (tools/salami-collect.sh found no a740_zap under /vendor/firmware or /vendor/firmware_mnt/image)"
+        "bytes": 12088,
+        "sha256": "d099257a17184b2e5076d21dae9aebeedf8456092e71a3c5ba3de147b2f31b3f",
+        "source": "CPH2451 crDroid 13 (vendor from OxygenOS) /vendor/firmware/a740_zap.mbn, adb pull 2026-12-04; the .mdt + .b00-.b02 split was pulled alongside"
       }
     }
   }
