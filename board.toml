@@ -28,11 +28,11 @@ os_profile = "ios-27.0.1-24A446"
 # GPT name "unixnu" only (drivers/ShengUfs/RootLayout.h); Android's userdata is never opened. The image file keeps the upstream
 # name userdata-root.img; it is written to unixnu, never to userdata.
 [userdata]
-# TODO(salami): fill from THIS phone after scripts/dual_sys/partition.py (UniXNU) creates "unixnu" at the end of userdata.
-# Run tools/salami-collect.sh afterwards: it prints the partition's first/last LBA. Never copy aston's numbers.
+# This unit's own numbers. No TWRP decrypts salami's /data on Android 17, so tools/salami-partition.py (wipe variant, UniXNU
+# gpt.py) wrote the GPT from crDroid recovery and Format data rebuilt userdata. Never copy aston's numbers.
 partition = "unixnu"
-first_lba = 0          # TODO(salami)
-last_lba = 0           # TODO(salami)
+first_lba = 52943616   # sda15, written 2026-12-04 by tools/salami-partition.py apply (32 GiB)
+last_lba = 61332223    # read back and verified; userdata (sda14) now ends at 52943615
 lba_bytes = 4096
 
 [kernel]
