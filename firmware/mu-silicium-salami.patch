@@ -24,25 +24,27 @@ index 50ae3e41..957a73cd 100755
          "Common/Mu",
          "Common/Mu_OEM_Sample",
 diff --git a/Platforms/OnePlus/salamiPkg/Include/DXE.inc b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
-index f801302f..c24cf08e 100755
+index f801302f..a790870c 100755
 --- a/Platforms/OnePlus/salamiPkg/Include/DXE.inc
 +++ b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
-@@ -41,6 +41,10 @@
+@@ -41,6 +41,12 @@
    INF Binaries/salami/MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
  
    INF FatPkg/EnhancedFatDxe/Fat.inf
 +  # UniXNU: the payload RAM disk must be in the firmware so the payload is found before its configuration is read; the XNU loader is
 +  # part of the firmware because a driver loaded from a volume can be refused by image verification (uefi-sheng DXE.inc).
 +  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  # salami: the GKI ABL drops the boot image ramdisk, so the payload comes from the unixnu partition (SHNGROOT object "Payload").
++  INF salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.inf
 +  INF DarwinBootPkg/Driver/DarwinBoot.inf
    INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
  
    INF Binaries/salami/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
 diff --git a/Platforms/OnePlus/salamiPkg/salami.dsc b/Platforms/OnePlus/salamiPkg/salami.dsc
-index 68900cdd..c497f958 100755
+index 68900cdd..47853277 100755
 --- a/Platforms/OnePlus/salamiPkg/salami.dsc
 +++ b/Platforms/OnePlus/salamiPkg/salami.dsc
-@@ -78,8 +78,22 @@
+@@ -78,8 +78,23 @@
    #
    ConfigurationMapLib|salamiPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
  
@@ -64,6 +66,7 @@ index 68900cdd..c497f958 100755
 +  UniXNUPkg/Application/UniXNU/UniXNU.inf
 +  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
 +  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.inf
 +  DarwinBootPkg/Driver/DarwinBoot.inf
 diff --git a/Platforms/OnePlus/salamiPkg/salami.fdf b/Platforms/OnePlus/salamiPkg/salami.fdf
 index 35616759..4d50ebde 100755
@@ -80,3 +83,377 @@ index 35616759..4d50ebde 100755
    # IORT DT
    INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
  
+diff --git a/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.inf b/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.inf
+new file mode 100644
+index 00000000..8b4eb8d6
+--- /dev/null
++++ b/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.inf
+@@ -0,0 +1,33 @@
++## @file
++#  OnePlus 11 (salami): publish the UniXNU payload volume stored as the "Payload" object of the unixnu partition's SHNGROOT manifest.
++#  SPDX-License-Identifier: BSD-2-Clause
++##
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = SalamiPayloadDxe
++  FILE_GUID                      = 2E6B9C41-0D57-4A8B-8F36-5B1C7A0E9D24
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = SalamiPayloadDxeEntry
++
++[Sources]
++  SalamiPayloadDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  DevicePathLib
++  MemoryAllocationLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Protocols]
++  gEfiBlockIoProtocolGuid                       ## PRODUCES CONSUMES
++  gEfiDevicePathProtocolGuid                    ## PRODUCES
++
++[Depex]
++  TRUE
+diff --git a/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.c b/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.c
+new file mode 100644
+index 00000000..45f8bb38
+--- /dev/null
++++ b/Platforms/OnePlus/salamiPkg/Drivers/SalamiPayloadDxe/SalamiPayloadDxe.c
+@@ -0,0 +1,329 @@
++/** @file
++  OnePlus 11 (salami): publish the UniXNU payload volume stored in the unixnu partition.
++
++  The salami ABL is a GKI boot chain: it does not hand the boot image's ramdisk to the kernel slot, so UniXNURamDiskDxe never sees
++  a payload there (first iOS boot test, 2026-12-04: "no boot entry found", drivers 0, kits 0). The payload therefore lives in the
++  unixnu partition, as the data object "Payload" of the SHNGROOT root manifest that UniXNU scripts/unixnu/userdata.py writes at its
++  first byte (`./unixnu build userdata --object Payload=payload.img`). This is the job aston's AstonConfigDxe (Ace3-UniXNU, not
++  public) does on the OnePlus Ace 3.
++
++  Every partition BlockIo that appears is probed once: the one whose first 4 KiB start with "SHNGROOT" (only unixnu) is searched
++  for the Payload object, its FAT boot sector is checked, and the object is published as a read-only 512-byte-block device
++  (device path: the partition's, plus a vendor node). The device is connected, so FAT mounts it and the UniXNU menu finds
++  \EFI\UniXNU\unixnu.toml on it like on any other volume. Nothing is ever written to the partition.
++
++  Manifest (little endian): "SHNGROOT", u32 version, u32 count, u64 image_bytes, then count 128-byte entries
++  {char name[32], u64 offset, u64 size, u32 block_size, u32 flags, u8 sha256[32], 40 reserved}; offsets are from the partition start.
++  The SHA-256 values are not checked here (no crypto library in this build); the writer verifies them on the phone after dd.
++
++  SPDX-License-Identifier: BSD-2-Clause
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/DevicePath.h>
++
++#define MANIFEST_BYTES   4096
++#define ENTRY_OFFSET     24
++#define ENTRY_BYTES      128
++#define MAX_ENTRIES      8
++#define PAYLOAD_BLOCK    512
++#define BOUNCE_BYTES     (1024 * 1024)
++
++STATIC CONST CHAR8  mPayloadName[] = "Payload";
++
++// {5A1A3D0E-7C39-4F51-9B2E-1D6C0B7E5A11}
++STATIC VENDOR_DEVICE_PATH  mPayloadNode = {
++  { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { (UINT8)sizeof (VENDOR_DEVICE_PATH), (UINT8)(sizeof (VENDOR_DEVICE_PATH) >> 8) } },
++  { 0x5A1A3D0E, 0x7C39, 0x4F51, { 0x9B, 0x2E, 0x1D, 0x6C, 0x0B, 0x7E, 0x5A, 0x11 } }
++};
++
++STATIC EFI_BLOCK_IO_PROTOCOL     *mSource;          // the unixnu partition
++STATIC UINT64                    mObjectOffset;     // bytes from the partition start
++STATIC UINT64                    mObjectBytes;
++STATIC UINT8                     *mBounce;          // page-aligned, BOUNCE_BYTES
++STATIC EFI_BLOCK_IO_MEDIA        mMedia;
++STATIC EFI_HANDLE                mPayloadHandle;
++STATIC BOOLEAN                   mPublished;
++STATIC VOID                      *mRegistration;
++
++STATIC
++EFI_STATUS
++ReadSourceBytes (
++  IN  UINT64  Offset,
++  IN  UINTN   Bytes,
++  OUT UINT8   *Buffer
++  )
++{
++  UINT32      Block = mSource->Media->BlockSize;
++  EFI_STATUS  Status;
++
++  while (Bytes > 0) {
++    UINT64  First  = Offset / Block;
++    UINTN   Skip   = (UINTN)(Offset % Block);
++    UINTN   Chunk  = MIN (Bytes, BOUNCE_BYTES - Skip);
++    UINTN   Span   = ALIGN_VALUE (Skip + Chunk, Block);   // <= BOUNCE_BYTES: it is a multiple of every block size accepted
++
++    Status = mSource->ReadBlocks (mSource, mSource->Media->MediaId, First, Span, mBounce);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++    CopyMem (Buffer, mBounce + Skip, Chunk);
++    Buffer += Chunk;
++    Offset += Chunk;
++    Bytes  -= Chunk;
++  }
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++PayloadReset (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN BOOLEAN                ExtendedVerification
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++PayloadRead (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  OUT VOID                   *Buffer
++  )
++{
++  if (Buffer == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++  if (MediaId != mMedia.MediaId) {
++    return EFI_MEDIA_CHANGED;
++  }
++  if ((BufferSize % PAYLOAD_BLOCK) != 0) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++  if ((Lba > mMedia.LastBlock) || ((BufferSize / PAYLOAD_BLOCK) > (mMedia.LastBlock + 1 - Lba))) {
++    return EFI_INVALID_PARAMETER;
++  }
++  if (BufferSize == 0) {
++    return EFI_SUCCESS;
++  }
++  return ReadSourceBytes (mObjectOffset + Lba * PAYLOAD_BLOCK, BufferSize, Buffer);
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++PayloadWrite (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN UINT32                 MediaId,
++  IN EFI_LBA                Lba,
++  IN UINTN                  BufferSize,
++  IN VOID                   *Buffer
++  )
++{
++  return EFI_WRITE_PROTECTED;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++PayloadFlush (
++  IN EFI_BLOCK_IO_PROTOCOL  *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_BLOCK_IO_PROTOCOL  mPayloadBlockIo = {
++  EFI_BLOCK_IO_PROTOCOL_REVISION,
++  &mMedia,
++  PayloadReset,
++  PayloadRead,
++  PayloadWrite,
++  PayloadFlush
++};
++
++/**
++  Probe one BlockIo handle: a logical partition whose first 4 KiB hold a SHNGROOT manifest with a Payload object.
++**/
++STATIC
++VOID
++ProbeHandle (
++  IN EFI_HANDLE  Handle
++  )
++{
++  EFI_STATUS                Status;
++  EFI_BLOCK_IO_PROTOCOL     *BlockIo;
++  EFI_DEVICE_PATH_PROTOCOL  *ParentPath;
++  EFI_DEVICE_PATH_PROTOCOL  *Path;
++  UINT8                     *Manifest;
++  UINT8                     Boot[PAYLOAD_BLOCK];
++  UINT32                    Version;
++  UINT32                    Count;
++  UINT32                    Index;
++  UINT64                    PartitionBytes;
++
++  if (mPublished || (Handle == mPayloadHandle)) {
++    return;
++  }
++  Status = gBS->HandleProtocol (Handle, &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++  if (EFI_ERROR (Status) || !BlockIo->Media->MediaPresent || !BlockIo->Media->LogicalPartition) {
++    return;
++  }
++  if ((BlockIo->Media->BlockSize == 0) || (BlockIo->Media->BlockSize > MANIFEST_BYTES) ||
++      ((MANIFEST_BYTES % BlockIo->Media->BlockSize) != 0)) {
++    return;
++  }
++  if (mBounce == NULL) {
++    mBounce = AllocatePages (EFI_SIZE_TO_PAGES (BOUNCE_BYTES));
++    if (mBounce == NULL) {
++      return;
++    }
++  }
++  Status = BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, 0, MANIFEST_BYTES, mBounce);
++  if (EFI_ERROR (Status) || (CompareMem (mBounce, "SHNGROOT", 8) != 0)) {
++    return;
++  }
++
++  Manifest = mBounce;
++  Version  = ReadUnaligned32 ((CONST UINT32 *)(Manifest + 8));
++  Count    = ReadUnaligned32 ((CONST UINT32 *)(Manifest + 12));
++  PartitionBytes = MultU64x32 (BlockIo->Media->LastBlock + 1, BlockIo->Media->BlockSize);
++  DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: SHNGROOT v%u, %u entries, partition 0x%lx bytes\n", Version, Count, PartitionBytes));
++  if ((Version < 2) || (Count == 0) || (Count > MAX_ENTRIES)) {
++    DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: manifest has no data objects (build userdata with --object Payload=payload.img)\n"));
++    return;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    CONST UINT8  *Entry = Manifest + ENTRY_OFFSET + Index * ENTRY_BYTES;
++    UINT64       Offset = ReadUnaligned64 ((CONST UINT64 *)(Entry + 32));
++    UINT64       Size   = ReadUnaligned64 ((CONST UINT64 *)(Entry + 40));
++
++    if (AsciiStrnCmp ((CONST CHAR8 *)Entry, mPayloadName, sizeof (mPayloadName)) != 0) {
++      continue;
++    }
++    if ((Size == 0) || ((Size % PAYLOAD_BLOCK) != 0) || (Offset + Size > PartitionBytes) || (Offset + Size < Offset)) {
++      DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: Payload object 0x%lx+0x%lx outside the partition\n", Offset, Size));
++      return;
++    }
++    mSource       = BlockIo;
++    mObjectOffset = Offset;
++    mObjectBytes  = Size;
++    break;
++  }
++  if (mSource == NULL) {
++    DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: no Payload object in the manifest\n"));
++    return;
++  }
++
++  Status = ReadSourceBytes (mObjectOffset, sizeof (Boot), Boot);
++  if (EFI_ERROR (Status) || (Boot[510] != 0x55) || (Boot[511] != 0xAA)) {
++    DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: Payload at 0x%lx is not a FAT volume (%r)\n", mObjectOffset, Status));
++    mSource = NULL;
++    return;
++  }
++
++  mMedia.MediaId          = 1;
++  mMedia.RemovableMedia   = FALSE;
++  mMedia.MediaPresent     = TRUE;
++  mMedia.LogicalPartition = FALSE;
++  mMedia.ReadOnly         = TRUE;
++  mMedia.WriteCaching     = FALSE;
++  mMedia.BlockSize        = PAYLOAD_BLOCK;
++  mMedia.IoAlign          = 1;
++  mMedia.LastBlock        = mObjectBytes / PAYLOAD_BLOCK - 1;
++
++  ParentPath = DevicePathFromHandle (Handle);
++  Path       = (ParentPath != NULL) ? AppendDevicePathNode (ParentPath, (EFI_DEVICE_PATH_PROTOCOL *)&mPayloadNode)
++                                    : AppendDevicePathNode (NULL, (EFI_DEVICE_PATH_PROTOCOL *)&mPayloadNode);
++  if (Path == NULL) {
++    mSource = NULL;
++    return;
++  }
++
++  mPublished    = TRUE;
++  mPayloadHandle = NULL;
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &mPayloadHandle,
++                  &gEfiDevicePathProtocolGuid,
++                  Path,
++                  &gEfiBlockIoProtocolGuid,
++                  &mPayloadBlockIo,
++                  NULL
++                  );
++  DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: payload 0x%lx bytes at partition offset 0x%lx published %r\n",
++          mObjectBytes, mObjectOffset, Status));
++  if (EFI_ERROR (Status)) {
++    mPublished = FALSE;
++    mSource    = NULL;
++    return;
++  }
++  gBS->ConnectController (mPayloadHandle, NULL, NULL, TRUE);
++}
++
++STATIC
++VOID
++EFIAPI
++OnBlockIo (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS  Status;
++  UINTN       Size;
++  EFI_HANDLE  Handle;
++
++  while (!mPublished) {
++    Size   = sizeof (Handle);
++    Status = gBS->LocateHandle (ByRegisterNotify, NULL, mRegistration, &Size, &Handle);
++    if (EFI_ERROR (Status)) {
++      break;
++    }
++    ProbeHandle (Handle);
++  }
++}
++
++EFI_STATUS
++EFIAPI
++SalamiPayloadDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  EFI_EVENT   Event;
++  EFI_HANDLE  *Handles;
++  UINTN       Count;
++  UINTN       Index;
++
++  // Partitions that already exist, then every BlockIo installed later (the UFS partitions appear when BDS or UniXNU connects).
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
++  if (!EFI_ERROR (Status)) {
++    for (Index = 0; Index < Count && !mPublished; Index++) {
++      ProbeHandle (Handles[Index]);
++    }
++    FreePool (Handles);
++  }
++  if (mPublished) {
++    return EFI_SUCCESS;
++  }
++  Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnBlockIo, NULL, &Event);
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->RegisterProtocolNotify (&gEfiBlockIoProtocolGuid, Event, &mRegistration);
++  }
++  DEBUG ((DEBUG_ERROR, "SALAMIPAYLOAD: waiting for the unixnu partition (%r)\n", Status));
++  return EFI_SUCCESS;
++}

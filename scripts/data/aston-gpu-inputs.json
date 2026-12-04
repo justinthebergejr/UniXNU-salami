@@ -1,11 +1,11 @@
 {
-  "comment": "OnePlus Ace 3 (PJE110) GPU firmware the kernel embeds in place of the reference board's. The ZAP shader is signed by the phone maker and authenticated by TrustZone (PAS), so only the phone's own image runs. Fill bytes and sha256 from scripts/pull-aston-gpu-firmware.sh; the file itself stays under .cache/firmware/aston-gpu and never enters the repository. With sha256 null the kernel carries an empty ZAP image and the GPU stops at its ZAP step.",
+  "comment": "salami (OnePlus 11): no ZAP pin yet. The pin below was the OnePlus Ace 3's (aston) own image and cannot run here: the ZAP shader is signed by the phone maker and authenticated by TrustZone. With sha256 null scripts/build-adreno740-kits.py embeds an empty ZAP image and the GPU stops at its ZAP step (milestone 3 fills this from salami's vendor firmware). Aston's former pin: 12088 bytes, sha256 39dad2d75b234c2664a3d8435d32debc50c933825056e6badf40eb409e8a8bbb.",
   "firmware": {
     "files": {
       "qcom/sm8550/aston/a740_zap.mbn": {
-        "bytes": 12088,
-        "sha256": "39dad2d75b234c2664a3d8435d32debc50c933825056e6badf40eb409e8a8bbb",
-        "source": "PJE110 ColorOS 15.0.0.870(CN01) vendor_b /firmware/a740_zap.mbn (read from the erofs image dumped in TWRP, 2026-11-08); its three segments equal a740_zap.mdt + .b00-.b02 joined (they differ only in padding)"
+        "bytes": null,
+        "sha256": null,
+        "source": "salami: not collected yet (tools/salami-collect.sh found no a740_zap under /vendor/firmware or /vendor/firmware_mnt/image)"
       }
     }
   }

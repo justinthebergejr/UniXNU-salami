@@ -9,7 +9,7 @@ board with the Adreno 740 Metal driver). Like aston, the package keeps the refer
 and aston's own source names (`aston-*`, `Aston*.c`), because the shared scripts and drivers address them by those names.
 aston's own README is kept as `README-aston.md`.
 
-**Status: milestone 0 reached (2026-12-03): `fastboot boot menu.img` shows the UniXNU menu on this CPH2451. No iOS boot yet.** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
+**Status: milestone 1 reached (2026-12-04): iOS 27.0.1 boots to the lock screen on this CPH2451 (CPU display path, no touch, no GPU).** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
 personal on the phone.
 
 ## What carries over from aston, and what doesn't
@@ -116,6 +116,25 @@ fastboot boot ~/salami/ios.img
 
 Pick the iOS entry. **Milestone 1:** the boot screen, the kernel log, then SpringBoard at 360x804 points, drawn by the CPU, without
 touch. aston's first boot looked like this.
+
+## What the first boot actually needed (2026-12-04)
+
+The steps above are the scaffold's plan; the boot that reached the lock screen differed in these places:
+
+- **UniXNU checkout.** Apply `unixnu-patches/000*.patch` to UniXNU before `defconfig` (they add the iOS 27 profile). The firmware builds on
+  UniXNU main; the kernel builds on the CI pin `00f47f6`, where the ArmCpu and AdrenoMetal patches also apply (`tools/build-local.sh`
+  makes that worktree as `../UniXNU-ci`, or `.github/workflows/package.yml` on GitHub).
+- **Partition.** No TWRP decrypts salami's `/data` on Android 17, so `tools/salami-partition.py plan|apply` (UniXNU `gpt.py`, wipe variant)
+  wrote the GPT from crDroid recovery (`adb root` works there), then *Format data*. `unixnu` is sda15, LBA 52943616..61332223.
+- **Payload delivery.** The GKI ABL drops the boot image ramdisk, so the payload lives in `unixnu` as the SHNGROOT object `Payload`, and
+  `SalamiPayloadDxe` (in `firmware/mu-silicium-salami.patch`) publishes it to the menu. Boot with `bootimg --ramdisk none`.
+- **Root image.** The header-only root policies need their tables in the image: `scripts/make-vroot-tables.py` makes `OS.vroot` and
+  `SystemOS.vroot`, then
+  `./unixnu build userdata --object OS.vroot=... --object SystemOS.vroot=... --object Payload=<payload.img>` (16.56 GB).
+  Write it from recovery with `tools/rec.sh` first, never with the `fastboot flash userdata` line the build prints.
+  After a kernel rebuild only the manifest (MiB 0) and the tail from MiB 15495 change.
+- **First boot.** Pick *Install and boot* > *Erase Data, skip Hello, boot*: the Data store window is blank on a new install, and
+  RamBlock refuses a 14 GiB Data volume until the store is made.
 
 ## Milestones after the first boot
 

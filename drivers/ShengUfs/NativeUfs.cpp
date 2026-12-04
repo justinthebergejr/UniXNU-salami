@@ -2423,6 +2423,12 @@ bool NativeUfs::startRoot (IOService *provider)
     void discard (unsigned index) { discardPendingWindow (index); }
   } operations = { this, layout };
   UfsRootPublicationResult result = ufsPrepareRootWindows (operations, layout->windows);
+  // salami bring-up: name the window and the stage in the panic text (the log window is not open yet at step 3).
+  static char prepareWhy[192];
+  snprintf (prepareWhy, sizeof (prepareWhy), "root window preparation failed: window %u %s, stage '%s', verify %d, policies %llu",
+            result.index, result.index < layout->windows ? layout->window[result.index].name : "-",
+            gRootDiagnostic.stage ? gRootDiagnostic.stage : "-", static_cast<int> (gRootDiagnostic.verify),
+            static_cast<unsigned long long> (gRootDiagnostic.policyCount));
   IOFree (layout, sizeof (RootLayout));
   if (result.phase != UfsRootPhase::Complete) {
     gPending = 0;
@@ -2433,7 +2439,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOService::stop (provider);
     rootDiagnosticFailure (result.phase == UfsRootPhase::Schedule ? "root publisher thread creation failed" :
                           result.phase == UfsRootPhase::Identity ? "signed window identities rejected" :
-                          "root window preparation failed");
+                          prepareWhy);
     return false;
   }
   return true;

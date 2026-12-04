@@ -53,6 +53,8 @@ static void boot_log_check(void *, wait_result_t)
     }
 }
 
+extern "C" { extern unsigned long gPhysBase, gPhysSize; }
+
 static const OSMetaClass *storageParent;
 static IOService *storageDriver;
 static bool attempted;
@@ -76,7 +78,23 @@ static void start_data_disk(IOService *provider)
     IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
     if (!disk) panic("SourceStorage: cannot allocate the Data disk");
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
-    if (step) panic("SourceStorage: Data disk %s failed", step);
+    if (step) {
+        // salami bring-up: say where the seed is against the kernel's physical range (NativeRamBlock::start refuses outside it).
+        uint64_t physical = 0, bytes = 0;
+        const char *key = "none";
+        IORegistryEntry *m = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+        OSData *range = m ? OSDynamicCast(OSData, m->getProperty("PackedRAMDisk")) : nullptr;
+        if (range) key = "PackedRAMDisk";
+        else if (m && (range = OSDynamicCast(OSData, m->getProperty("RAMDisk")))) key = "RAMDisk";
+        if (range && range->getLength() == 16) {
+            memcpy(&physical, range->getBytesNoCopy(), 8);
+            memcpy(&bytes, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+        }
+        OSSafeReleaseNULL(m);
+        panic("SourceStorage: Data disk %s failed: %s 0x%llx+0x%llx, phys 0x%llx+0x%llx", step, key,
+              (unsigned long long)physical, (unsigned long long)bytes,
+              (unsigned long long)gPhysBase, (unsigned long long)gPhysSize);
+    }
     printf("SourceStorage: Data disk started\n");
 }
 
