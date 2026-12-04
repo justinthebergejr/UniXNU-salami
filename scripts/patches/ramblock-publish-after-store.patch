@@ -1,0 +1,55 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -306,6 +306,22 @@
+     IOLockUnlock(gate);
+   }
+ 
++  // APFS may read container checkpoints as soon as registerService publishes the disk.
++  // Switching from seed-only reads to persisted blocks after probing invalidates those caches.
++  bool publishStorage() {
++    attachStore();
++    const unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
++    if ((mode == 2 && !direct) || (isBig && !direct) || (mode && native_data_persist_state == 4)) {
++      IOLog("NativeRamBlock: Data not published: persistence state %u header %u; preserve the installation seed\n",
++            native_data_persist_state, native_data_persist_header);
++      return false;
++    }
++    online = true;
++    native_ram_block_ready = 1;
++    registerService();
++    return true;
++  }
++
+   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
+   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
+     if(!gate || !base || !bytes || !hash)return false;
+@@ -404,10 +420,7 @@
+   native_ram_block_bytes = logical;
+   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
+   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
+-  online = true;
+-  native_ram_block_ready = 1;
+-  registerService();
+-  return true;
++  return publishStorage();
+ }
+ 
+ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+@@ -445,8 +458,7 @@
+   }
+   uint64_t actual;bool noMemory=false;
+   if(isBig && !direct) {
+-    // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
+-    // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.
++    // Defensive seed-only path. Large disks are not published unless the persistent store is ready.
+     if(buffer->getDirection()==kIODirectionIn) {
+       struct SeedReadOps {
+         IOMemoryDescriptor *buffer;
+@@ -643,7 +655,6 @@
+     for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
+       NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
+       if (!ram) continue;
+-      ram->attachStore();
+       if (!ram->seedInfo(&base,&bytes,hash)) continue;
+       candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+       snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());

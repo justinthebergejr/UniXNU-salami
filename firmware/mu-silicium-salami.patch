@@ -1,0 +1,69 @@
+diff --git a/Platforms/OnePlus/salamiPkg/DeviceBuild.py b/Platforms/OnePlus/salamiPkg/DeviceBuild.py
+index 50ae3e4..957a73c 100755
+--- a/Platforms/OnePlus/salamiPkg/DeviceBuild.py
++++ b/Platforms/OnePlus/salamiPkg/DeviceBuild.py
+@@ -30,6 +30,7 @@ class CommonPlatform ():
+     Scopes = ('salami', 'gcc_aarch64_linux', 'edk2-build')
+     WorkspaceRoot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+     PackagesPath = (
++        os.path.join(os.environ.get("UNIXNU_ROOT", os.path.join(WorkspaceRoot, "..", "UniXNU")), "package"),
+         "Platforms/OnePlus",
+         "Common/Mu",
+         "Common/Mu_OEM_Sample",
+diff --git a/Platforms/OnePlus/salamiPkg/Include/DXE.inc b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
+index f801302..c24cf08 100755
+--- a/Platforms/OnePlus/salamiPkg/Include/DXE.inc
++++ b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
+@@ -41,6 +41,10 @@
+   INF Binaries/salami/MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+ 
+   INF FatPkg/EnhancedFatDxe/Fat.inf
++  # UniXNU: the payload RAM disk must be in the firmware so the payload is found before its configuration is read; the XNU loader is
++  # part of the firmware because a driver loaded from a volume can be refused by image verification (uefi-sheng DXE.inc).
++  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  INF DarwinBootPkg/Driver/DarwinBoot.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
+   INF Binaries/salami/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+diff --git a/Platforms/OnePlus/salamiPkg/salami.dsc b/Platforms/OnePlus/salamiPkg/salami.dsc
+index 68900cd..c497f95 100755
+--- a/Platforms/OnePlus/salamiPkg/salami.dsc
++++ b/Platforms/OnePlus/salamiPkg/salami.dsc
+@@ -78,8 +78,22 @@
+   #
+   ConfigurationMapLib|salamiPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
+ 
++  #
++  # UniXNU
++  #
++  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
++
+ [Components]
+   #
+   # ACPI Tables
+   #
+   #salami/AcpiTables.inf
++
++  #
++  # UniXNU: boot menu, boot option registrar, payload RAM disk and the XNU loader (UniXNU docs/porting/uefi-firmware.md)
++  #
++  UniXNUPkg/Application/UniXNU/UniXNU.inf
++  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  DarwinBootPkg/Driver/DarwinBoot.inf
+diff --git a/Platforms/OnePlus/salamiPkg/salami.fdf b/Platforms/OnePlus/salamiPkg/salami.fdf
+index 3561675..4d50ebd 100755
+--- a/Platforms/OnePlus/salamiPkg/salami.fdf
++++ b/Platforms/OnePlus/salamiPkg/salami.fdf
+@@ -95,6 +95,10 @@ READ_LOCK_STATUS   = TRUE
+   #INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
+   #INF RuleOverride = ACPITABLE salami/AcpiTables.inf
+ 
++  # UniXNU
++  INF UniXNUPkg/Application/UniXNU/UniXNU.inf
++  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++
+   # IORT DT
+   INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+ 

@@ -1,0 +1,220 @@
+schema_version = 2
+
+# OnePlus 11 5G CPH2451 (North America, OnePlus board name "salami", project 22861), SM8550-AB, 16 GiB / 256 GiB (UFS 4.0).
+# Derived from UniXNU-aston (OnePlus Ace 3, b8832d7), itself derived from UniXNU-sheng 689400177f93219a38bd7cf5ae2e9f5782adc594
+# (Xiaomi Pad 6S Pro, the reference SM8550 board), on the iOS 27.0.1 (24A446) chain as iPhone17,2 (D94AP).
+# Like aston, the package keeps the reference kit name "sheng" (installed as kits/sheng), the "sheng-*" boot argument names and
+# aston's own source names (aston-*, Aston*.c): the shared scripts and drivers address them by those names.
+#
+# FIRST-BOOT PROFILE. Everything wired to aston-only hardware is off in [payload] kernel_args until measured on salami:
+#   touch     aston: Synaptics S3910, TouchComm v2, SPI on QUP1 SE4.  salami: Synaptics S3908, TouchComm v1 (0xA5 framing),
+#             I2C 0x4B on the same QUP1 SE4 (gpio44 SDA / gpio45 SCL, function 1). Reset gpio24, ATTN gpio25, VDD gpio10 and
+#             VCC ldob4 are the same on both boards (degdag/tcmkbd hardware map). Needs an I2C transport + TCM v1 protocol.
+#   battery   aston's bq28z610 on QUP2 SE0 is unverified on salami (charger oplus-chg-22861).
+#   ADSP      aston reads ADSP firmware at board-specific modem_a offsets.
+#   backlight aston's DCS path targets the AA551 panel; salami's is AA536 (qcom,mdss_dsi_panel_AA536_P_3_A0001_dsc_cmd).
+#   Wi-Fi     both boards should carry a WCN7850, but board data and PCIe wiring are unmeasured.
+#   GPU       needs this phone's own a740 ZAP image (scripts/pull-aston-gpu-firmware.sh, adapted). CPU display path first.
+[board]
+name = "salami"
+soc = "SM8550"
+description = "OnePlus 11 5G CPH2451"
+kit = "sheng"
+soc_source = "sm8550"
+os_profile = "ios-27.0.1-24A446"
+
+# The iOS partition carved from the end of Android's userdata (dual_sys plan-32g, sda15, 32 GiB). ShengUfs is built to match the
+# GPT name "unixnu" only (drivers/ShengUfs/RootLayout.h); Android's userdata is never opened. The image file keeps the upstream
+# name userdata-root.img; it is written to unixnu, never to userdata.
+[userdata]
+# TODO(salami): fill from THIS phone after scripts/dual_sys/partition.py (UniXNU) creates "unixnu" at the end of userdata.
+# Run tools/salami-collect.sh afterwards: it prints the partition's first/last LBA. Never copy aston's numbers.
+partition = "unixnu"
+first_lba = 0          # TODO(salami)
+last_lba = 0           # TODO(salami)
+lba_bytes = 4096
+
+[kernel]
+defconfig = "salami_ios27_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+# The reference 24A446 archive chain. build-gop-legacy-display-27.py builds the board objects (touch, keys, brightness, battery,
+# CPU frequency, GPU power) and links them against the original families of this fileset. fetch-sheng-dts.py and the prepare-sheng-*
+# generators still read the reference board's devicetree for the GPU inputs (the same kalama GPU and GMU nodes).
+archives = [
+  "prepare-aston-ramblock.py",
+  # Before any storage step: component:ShengUfs runs build-sheng-source-storage.py without --policy-dir.
+  "stage-aston-root-policies.py scripts/policies/ios-27.0.1-24A446",
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "build-sheng-source-storage.py --policy-dir scripts/policies/ios-27.0.1-24A446",
+  "component:RamBlock",
+  "component:Adreno740",
+  "fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "prepare-sheng-gmu.py",
+  "prepare-sheng-gpu-smmu.py",
+  "prepare-sheng-gmu-votes.py",
+  "build-adreno740-kits.py",
+  # The IOAcceleratorES ABI of this kernelcache, before the accelerator builder seeds the iPad record.
+  "stage-aston-accelerator-abi.py",
+  "build-adreno740-accelerator.py",
+  "component:AppleKeyStoreState",
+  "build-gop-legacy-display-27.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[kernel.prelink]
+# The profile's roots plus the USB device and host stacks (the reference board's list; the SoC's USB controller is the same).
+# The iPhone17,2 fileset has no com.apple.iokit.IOHIDEventDriver bundle (the class ships in IOHIDFamily).
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub",
+  "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver",
+  "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC",
+]
+
+[firmware]
+# Mu-Silicium salamiPkg (Project-Silicium/Mu-Silicium 147965d; UEFI status: display, UFS, side buttons, USB device mode working)
+# with the UniXNU modules added by firmware/mu-silicium-salami.patch. Build: ./unixnu build firmware --uefi ../Mu-Silicium
+config = "salami"
+dsc = "Platforms/OnePlus/salamiPkg/salami.dsc"
+fd = "Build/salamiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+
+[payload]
+volume = "SALAMIESP"
+size_mib = 176
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+loader = "firmware"
+title = "iOS"
+dram_size = "0x80000000"
+skip_setup_tool = "scripts/seed-data-skip-setup.py"
+panic_screen = true
+# salami first boot = aston's "safe (CPU display)" entry: the CPU draws into the firmware framebuffer (1080x2412 GOP on this phone,
+# Mu-Silicium salamiPkg PcdFrameBuffer*), no GPU, no fuel gauge, no DSP, no panel DCS, no Wi-Fi and no touch (aston's S3910 SPI driver
+# must not drive salami's S3908 I2C bus). Goal: the boot screen, the kernel log and SpringBoard on the panel; then add one block at a
+# time, each measured on this phone (README "Milestones").
+# Scale 3 on the 1080x2412 framebuffer gives 360x804 points.
+kernel_args = [
+  "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+  "native-source-storage=1", "native-ufs-root=1",
+  "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=3", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1",
+  "sheng-aks=1", "offline-hid-input=1", "offline-hid-home=1",
+  # Keys: power on PMK8550 PON and volume on PM8550 GPIO, the same PMICs as aston. Volume up/down may be swapped against aston;
+  # sheng-buttons-swap=0 restores the reference order.
+  "sheng-buttons=1", "sheng-log=1",
+  "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-edge=1", "sheng-data-persist=2", "sheng-cpufreq=4",
+  "sheng-cpufreq-boost-ms=80", "sheng-cpufreq-frame-ms=0",
+  "no-lc=1", "vsync=60", "vsync-fixed=1", "sheng-disable-watchdogd=1", "sheng-lite=1",
+]
+
+[payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "ios27"
+build = "24A446"
+# The Data volume inside unixnu after the OS root windows and the log. iOS: the root image is about 16.56 GB (OS 10223616000 and
+# SystemOS 6023020544 bytes, the two .vroot tables and the payload), the store window of 14 GiB plus its bitmap starts at block
+# 4456335 of unixnu (8388608 blocks, 1 GiB log reserve at the end), about 1.7 GB above the root image.
+data_gib = 14
+skip_setup = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+# The iPadOS 27 wallpaper overlays name iPad paths; iOS has none yet.
+wallpapers = []
+# The Metal plugin (Turnip and metal2vulkan) in the GPU addon, without wallpapers.
+gpu_addon = false   # salami: on once the phone's ZAP image is in (milestone 3)
+# Owner overlays of sealed system files, made from the OS image into the GPU addon (unixnu-patches/0003): configd's InterfaceNamer
+# with short wait timeouts, which the kernel mounts over its bundle (patches/xnu-12377/aston-interface-namer-overlay.patch).
+overlay_tool = "scripts/aston-runtime-overlays.py"
+# The Wi-Fi supplicant and its launchd job in the GPU addon, with the merged launchd cache (as the reference board). The WCN7850
+# firmware is not staged here: the kernel reads it from the root image object "Wifi".
+wifi_tool = "scripts/build-wifi-userspace.py"
+wifi_target = "ios27"
+wifi_launchd_cache = true
+wifi_bin_prefix = "wifi-bin"
+# launchd loads spaceattributiond (Settings > iPhone Storage sizes) only where the device tree has /filesystems e-apfs. That property
+# also turns on Enhanced APFS in the APFS kext (new volume format, volume fixups at mount, metadata crypto), so the board does not
+# set it; the merged cache drops the requirement for this job instead (unixnu-patches/0004). Boot 9: "Service cannot be loaded on
+# this hardware", every lookup of com.apple.spaceattributiond failed and Settings read Zero KB.
+launchd_job_device_tree = ["com.apple.spaceattributiond"]
+
+[payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
+FORCE_SOFTWARE_RENDERER = "0"
+CI_ENABLE_METAL_GPU = "0"
+
+[payload.install]
+title = "Install and boot"
+confirm = "ERASE all iOS user data and install again?"
+confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"]
+# RamBlock reads data-reset (UniXNU 47ec6a5); BootWatchdogPolicy.c reads it too.
+confirm_args = ["data-reset=1", "data-reset=2"]
+
+[payload.adt]
+chip_id = "8142"
+owned_memory_size = "0x130000000"
+packed_data_ramdisk = true
+persistent_data = true
+unique_chip_id = "required"
+
+[bootimg]
+# TODO(salami): this phone's own firmware DTB (tools/salami-collect.sh pulls the stock dtb from boot/vendor_boot), /chosen initrd keys
+# removed. Mu-Silicium salamiPkg reserves the same splash range as aston and sheng: "Display Reserved" 0xB8000000 + 0x2B00000.
+dtb = "out/salami/firmware.dtb"
+dtb_node = [{ path = "/reserved-memory/splash_region", props = [{ name = "label", type = "s", value = "cont_splash_region" }, { name = "reg", type = "x", value = ["0x0", "0xb8000000", "0x0", "0x2b00000"] }] }]
+
+[device_tree]
+source = "device:dts/salami.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengPreflight", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal"]
+
+[adt.product.string]
+# The iPad model override of the iPadOS chain (J120AP) is left out: the profile's iPhone17,2 identity stands.
+artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+thin-bezel = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+# No Apple PMGR or SEP: report a virtual platform, so AMFI does not wait for an ApplePMGRNub (as the reference board).
+vmm-present = 1
+# memory/64K + 1024 for the owned 4864 MiB (the reference value).
+"kern.maxvnodes" = 78848
+
+[adt.chosen.u32]
+# SM8550 has no CTRR.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "salami_ipados27_defconfig"
+"ios-27.0.1-24A446" = "salami_ios27_defconfig"

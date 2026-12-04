@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// OnePlus 11 5G CPH2451 (salami, project 22861), 16 GiB / 256 GiB. Hardware description for XNU's ADT; the boot image carries the
+// firmware DTB. Derived from UniXNU-aston dts/aston.dts. Sources: OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550
+// branch oneplus/sm8550_b_16.0.0_oneplus_11, Mu-Silicium salamiPkg MemoryMapLib.c ("Display Reserved" 0xB8000000 + 0x2B00000)
+// and degdag/tcmkbd's salami hardware map. TODO(salami): re-check every value against this phone's stock DTB (tools/salami-collect.sh).
+/dts-v1/;
+/include/ "sm8550.dtsi"
+
+/ {
+    model = "OnePlus 11 5G CPH2451";
+    compatible = "oneplus,salami", "oneplus,cph2451", "qcom,sm8550";
+
+    // The WCN7850 on PCIe0, exported (/arm-io/wlan) before launchd evaluates wifid's device-tree condition, as on the reference
+    // board. WifiProbe owns the PCIe resources and fills local-mac-address at runtime.
+    wlan {
+        compatible = "qcom,wcn7850";
+        unixnu,adt-name = "wlan";
+        // salami first boot: Wi-Fi off until the WCN7850 wiring and board data are measured on this phone.
+        status = "disabled";
+    };
+
+    // Handoff window as on the reference board: DarwinBoot owns its kernel window through UEFI AllocatePages (owned_memory_size).
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0 0x80000000 0 0x80000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        // Mu-Silicium salamiPkg "Display Reserved" (same range as astonPkg): the framebuffer ABL lit and UEFI's GOP keeps scanning out.
+        splash_region: framebuffer@b8000000 {
+            label = "cont_splash_region";
+            reg = <0 0xb8000000 0 0x2b00000>;
+            no-map;
+        };
+    };
+};
+
+// SM8550 topology, same as the reference: cpu0-2 Cortex-A510 (E), cpu3-4 A715, cpu5-6 A710, cpu7 X3.
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
+&ufs { status = "okay"; };
+&ufsphy { status = "okay"; };
+&gpu { status = "okay"; };
+&gmu { status = "okay"; };
+&gpu_smmu { status = "okay"; };
