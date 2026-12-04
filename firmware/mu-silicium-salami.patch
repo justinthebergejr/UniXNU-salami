@@ -1,5 +1,18 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d208553..8cba3f9d 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -7,7 +7,7 @@ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad FD_SIZE + (_Payload - _Head) /* Image Size: shim + firmware volume (UniXNU bootimg checks it) */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
 diff --git a/Platforms/OnePlus/salamiPkg/DeviceBuild.py b/Platforms/OnePlus/salamiPkg/DeviceBuild.py
-index 50ae3e4..957a73c 100755
+index 50ae3e41..957a73cd 100755
 --- a/Platforms/OnePlus/salamiPkg/DeviceBuild.py
 +++ b/Platforms/OnePlus/salamiPkg/DeviceBuild.py
 @@ -30,6 +30,7 @@ class CommonPlatform ():
@@ -11,7 +24,7 @@ index 50ae3e4..957a73c 100755
          "Common/Mu",
          "Common/Mu_OEM_Sample",
 diff --git a/Platforms/OnePlus/salamiPkg/Include/DXE.inc b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
-index f801302..c24cf08 100755
+index f801302f..c24cf08e 100755
 --- a/Platforms/OnePlus/salamiPkg/Include/DXE.inc
 +++ b/Platforms/OnePlus/salamiPkg/Include/DXE.inc
 @@ -41,6 +41,10 @@
@@ -26,7 +39,7 @@ index f801302..c24cf08 100755
  
    INF Binaries/salami/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
 diff --git a/Platforms/OnePlus/salamiPkg/salami.dsc b/Platforms/OnePlus/salamiPkg/salami.dsc
-index 68900cd..c497f95 100755
+index 68900cdd..c497f958 100755
 --- a/Platforms/OnePlus/salamiPkg/salami.dsc
 +++ b/Platforms/OnePlus/salamiPkg/salami.dsc
 @@ -78,8 +78,22 @@
@@ -53,7 +66,7 @@ index 68900cd..c497f95 100755
 +  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
 +  DarwinBootPkg/Driver/DarwinBoot.inf
 diff --git a/Platforms/OnePlus/salamiPkg/salami.fdf b/Platforms/OnePlus/salamiPkg/salami.fdf
-index 3561675..4d50ebd 100755
+index 35616759..4d50ebde 100755
 --- a/Platforms/OnePlus/salamiPkg/salami.fdf
 +++ b/Platforms/OnePlus/salamiPkg/salami.fdf
 @@ -95,6 +95,10 @@ READ_LOCK_STATUS   = TRUE

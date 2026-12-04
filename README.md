@@ -9,7 +9,7 @@ board with the Adreno 740 Metal driver). Like aston, the package keeps the refer
 and aston's own source names (`aston-*`, `Aston*.c`), because the shared scripts and drivers address them by those names.
 aston's own README is kept as `README-aston.md`.
 
-**Status: scaffold, nothing booted yet.** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
+**Status: milestone 0 reached (2026-12-03): `fastboot boot menu.img` shows the UniXNU menu on this CPH2451. No iOS boot yet.** Experimental. iOS here runs with Apple's security model largely switched off; keep nothing
 personal on the phone.
 
 ## What carries over from aston, and what doesn't
@@ -20,7 +20,7 @@ personal on the phone.
 | UEFI firmware | Mu-Silicium `salamiPkg` (display, UFS, side buttons, USB device mode work) | `firmware/mu-silicium-salami.patch` adds the UniXNU modules |
 | Firmware DTB | Mu-Silicium `Resources/DTBs/salami.dtb`; splash 0xB8000000 + 0x2B00000, same as aston | `tools/make-firmware-dtb.sh` |
 | Display | Firmware framebuffer 1080x2412 (the GOP; the panel is 1440x3216 behind a Pixelworks iris bridge) | CPU display path, scale 3 = 360x804 points |
-| Panel | Samsung AMB670YF08 on the unit Mu-Silicium captured; another salami port lists AA536. **Check yours** | Backlight (DCS) off |
+| Panel | **This unit: Samsung AMB670YF07** (`qcom,mdss_dsi_panel_samsung_amb670yf07_fs_1440_3216_dsc_cmd`, collected 2026-12-03). Mu-Silicium captured AMB670YF08; another salami port lists AA536 | Backlight (DCS) off |
 | Touch | Synaptics **S3908**, TouchComm **v1** (`A5` framing), **I2C 0x4B** on QUP1 SE4, gpio44/45 fn 1. Reset gpio24, ATTN gpio25, VDD gpio10, VCC ldob4: the same pins and rails as aston | **Off.** aston's S3910 is TouchComm v2 over SPI on the same engine: needs an I2C transport and a v1 protocol layer (milestone 2) |
 | Keys | PMK8550 PON (power), PM8550 GPIO (volume), same PMICs as aston | On; up/down may be swapped (`sheng-buttons-swap=0`) |
 | GPU | Adreno 740, same as sheng and aston; needs this phone's own ZAP image | Off until milestone 3 |
@@ -67,6 +67,7 @@ adds the partition start/end and the live device tree. Paste its summary back in
 cd ~/salami/Mu-Silicium && git apply ../UniXNU-salami/firmware/mu-silicium-salami.patch
 cd ~/salami/UniXNU-salami && tools/make-firmware-dtb.sh ../Mu-Silicium
 cd ~/salami/UniXNU
+git apply ../UniXNU-salami/unixnu-patches/000*.patch   # adds the iOS 27 (iPhone17,2) profile; checked on UniXNU 1377404
 ./unixnu defconfig salami_ios27_defconfig -D ../UniXNU-salami
 ./unixnu build firmware --uefi ../Mu-Silicium
 ./unixnu bootimg --uefi ../Mu-Silicium --dtb ../UniXNU-salami/out/salami/firmware.dtb --ramdisk none -o ~/salami/menu.img
@@ -99,7 +100,7 @@ root adb, `scripts/dual_sys/partition.py` shrinks `userdata` and creates a 32 Gi
 
 1. `python3 ../UniXNU/scripts/dual_sys/partition.py inspect`, then the create step with 32 GiB. Read the guide first.
 2. Run `tools/salami-collect.sh` again with root. Copy the `unixnu` `first_lba` / `last_lba` into `board.toml` [userdata].
-3. `./unixnu build userdata --ipsw <iPhone17,1_27.0.1_24A446_Restore.ipsw> --dry-run`, check the capacity, then build it. Write it
+3. `./unixnu build userdata --ipsw <iPhone17,2_27.0.1_24A446_Restore.ipsw> --dry-run`, check the capacity, then build it. Write it
    with the command its report prints, **after checking that the command names `unixnu`, never `userdata`**. Set
    `[payload.adt] root_match_volume_uuid` as UniXNU `docs/guide/userdata.md` explains.
 
