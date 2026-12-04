@@ -35,6 +35,12 @@ def main():
         git('-C', str(directory), 'read-tree', '-mu', 'HEAD')
         head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
         if head != source['commit']:
+            # A branch ref moves (freebsd releng/15.1 was 3eb35a5 on 2026-12-03, the lock pins 95719d8): fetch the locked commit itself.
+            print(f'{name}: {source["ref"]} is now {head}; fetching the locked {source["commit"]}')
+            git('-C', str(directory), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', source['commit'])
+            git('-C', str(directory), 'checkout', '-q', '--detach', source['commit'])
+            head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        if head != source['commit']:
             raise SystemExit(f'{name}: {source["ref"]} is {head}, the lock expects {source["commit"]}')
         missing = [path for path in source['required'] if not (directory / path).is_file()]
         if missing:
