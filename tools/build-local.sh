@@ -151,6 +151,12 @@ shasum -a 256 "$WORK/runtime/data.dbr"
 say "kernel and payload"
 cd "$CI"
 export UNIXNU_DEVICE="$DEV" UNIXNU_UEFI="$MU" UNIXNU_SEED_FIRST_BOOT_MIGRATION=1
+# The kernel's Wi-Fi stack (scripts/build-gop-legacy-display-27.py). ASTON_WIFI=0 tools/build-local.sh builds without it, for
+# example if the link reports "Native code would collide with collection data" (the iPhone17,2 fileset leaves little room).
+export ASTON_WIFI="${ASTON_WIFI:-1}"
+# AppSync (for its backboardd brightness tweak) is pinned to the iPadOS binaries; take the iPhone17,2 ones of the same build
+# (unixnu-patches/0005). The learned hashes are printed in the runtime log.
+export UNIXNU_APPSYNC_LEARN=1
 [ -n "${UNIXNU_IPSW:-}" ] || { [ -f "$TOP/iPhone17,2_27.0.1_24A446_Restore.ipsw" ] && export UNIXNU_IPSW="$TOP/iPhone17,2_27.0.1_24A446_Restore.ipsw"; }
 start=$(date +%s)
 ./unixnu defconfig salami_ios27_defconfig -D "$DEV"

@@ -18,5 +18,14 @@ grep -v '^\s*#' "$DEV/drivers/submodules.lock" | while read -r path url commit; 
   git -C "$dir" submodule update -q --init --recursive --depth 1
   echo "fetch $path $(git -C "$dir" rev-parse HEAD)"
 done
+# salami's changes to the driver checkouts: drivers/patches/<checkout>/*.patch, applied once (a patch that reverses cleanly is in).
+for d in "$DEV"/drivers/patches/*/; do
+  [ -d "$d" ] || continue
+  dir="$DEV/drivers/$(basename "$d")"
+  for p in "$d"*.patch; do
+    if git -C "$dir" apply --reverse --check "$p" 2>/dev/null; then echo "have  $(basename "$d")/$(basename "$p")"
+    else git -C "$dir" apply "$p"; echo "apply $(basename "$d")/$(basename "$p")"; fi
+  done
+done
 # Ath12kWifi's own source fetch needs pattern-mode sparse checkouts (scripts/prefetch-ath12k-sources.py).
 python3 "$DEV/scripts/prefetch-ath12k-sources.py" "$DEV/drivers/Ath12kWifi"

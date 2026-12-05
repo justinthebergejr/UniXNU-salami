@@ -1,0 +1,66 @@
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -350,25 +350,36 @@
+ unsigned gSmmuBank, gSmmuPages;
+ constexpr uint32_t kCbSctlr = 0x0, kCbTcr2 = 0x10, kCbTtbr0 = 0x20, kCbTtbr1 = 0x28, kCbTcr = 0x30, kCbMair0 = 0x38, kCbMair1 = 0x3c, kCbFsr = 0x58,
+     kCbTlbiAsid = 0x610, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
++// Why smmuIdentity refused, in [usb] smmu= (0xe00000NN; the slot and bank once it succeeds): 1 map, 2 lock, 3 geometry, 4 the stream
++// shares a masked or multi-stream match, 5 no free match slot, 6 no free bank, 7 page table, 8 readback.
++static bool smmuFail(uint32_t why) {native_usb_stats[7] = 0xe0000000u | why; return false;}
+ bool smmuIdentity() {
+-    if (!mapRegion(gSmmu, kSmmu, 0xd0000)) return false;
++    if (!mapRegion(gSmmu, kSmmu, 0xd0000)) return smmuFail(1);
+     AppsSmmuLock guard;
+-    if (!guard.ready()) return false;
++    if (!guard.ready()) return smmuFail(2);
+     const uint32_t idr0 = gSmmu.va[0x20 / 4], idr1 = gSmmu.va[0x24 / 4];
+     unsigned groups = idr0 & 255;
+     if (groups > 128) groups = 128;
+     const unsigned banks = idr1 & 255, pages = 1u << (((idr1 >> 28) & 7) + 1);
+-    if ((idr1 >> 31) || !groups || banks < 2 || banks > 128 || pages > 128 || (pages + banks) * 4096u > 0xd0000u) return false;
++    if ((idr1 >> 31) || !groups || banks < 2 || banks > 128 || pages > 128 || (pages + banks) * 4096u > 0xd0000u) return smmuFail(3);
+     uint64_t used[2] = {};
+-    unsigned slot = 0xffffffffu;
++    unsigned slot = 0xffffffffu, reuse = 0xffffffffu;
+     for (unsigned i = 0; i < groups; ++i) {
+         const uint32_t smr = gSmmu.va[(0x800 + 4 * i) / 4];
+         if (!(smr & 0x80000000u)) {if (slot == 0xffffffffu) slot = i; continue;}
+         const uint32_t s2cr = gSmmu.va[(0xc00 + 4 * i) / 4];
+-        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {IOLog("qcom-dwc3: stream already mapped %x %x\n", smr, s2cr); return false;}
++        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {
++            // salami: the boot firmware (UEFI runs the controller in device mode) can leave this stream matched. An exact match of
++            // this stream alone is taken over; a masked match also covers other masters and is left alone.
++            IOLog("qcom-dwc3: stream already mapped %x %x\n", smr, s2cr);
++            if ((smr & 0x7fffffffu) != kSid || reuse != 0xffffffffu) return smmuFail(4);
++            reuse = i;
++            continue;
++        }
+         if (((s2cr >> 16) & 3) == 0) used[(s2cr & 127) / 64] |= 1ull << ((s2cr & 127) % 64);
+     }
+-    if (slot == 0xffffffffu) return false;
++    if (reuse != 0xffffffffu) slot = reuse;
++    if (slot == 0xffffffffu) return smmuFail(5);
+     // The last bank is the shared bypass bank. Take the highest bank no stream uses and no firmware left enabled.
+     unsigned bank = 0xffffffffu;
+     for (unsigned b = banks - 1; b-- > 0;) {
+@@ -377,9 +388,9 @@
+         bank = b;
+         break;
+     }
+-    if (bank == 0xffffffffu) return false;
++    if (bank == 0xffffffffu) return smmuFail(6);
+     gSmmuTable = IOBufferMemoryDescriptor::withOptions((IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 4096);
+-    if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return false;
++    if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return smmuFail(7);
+     uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
+     bzero(table, 4096);
+     // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0. Below 2 GiB
+@@ -413,6 +424,8 @@
+     const bool ok = (cb[kCbSctlr / 4] & 1u) && (gSmmu.va[(0xc00 + 4 * slot) / 4] & 255) == bank &&
+                     gSmmu.va[(0x800 + 4 * slot) / 4] == (0x80000000u | kSid);
+     if (!ok) IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
++    if (!ok) return smmuFail(8);
++    if (reuse != 0xffffffffu) native_usb_stats[7] = native_usb_stats[7] | 0x8000u;   // took over the firmware's match
+     return ok;
+ }
+ }  // namespace

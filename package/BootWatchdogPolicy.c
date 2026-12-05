@@ -43,7 +43,16 @@ static const char lite_jobs[]=
 // it held a GPU client and wrote denied trace files every 5 s). The scheduler hygiene checks of a development kernel trace instead
 // of panicking, as a shipping (release) kernel has none: an interrupts-off window of 786 us in a work queue thread's priority change
 // panicked the board (untagged-203fd45bf).
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+// salami: sheng-aks-sls=3 reports MobileKeyBag's "no passcode" lock state, as the reference board's command line does (aks-sls=3).
+// Without it lockdownd refuses to pair over USB even after Trust is tapped (idevicepair: "the user denied the trust dialog",
+// 2026-12-04); here because the boot line is at its 1000-byte limit.
+// sheng-audio=17 (off for now, see board.toml audio_tool): the audio service and DSP playback path without the reference board's CS35L43 amplifiers (AudioProbe.cpp bit 16),
+// so iOS has an audio output device and routes to Bluetooth (AirPods) work; the speakers stay silent until the TFA98xx driver.
+// sheng-gpu-dcvs-min=4 (401 MHz floor instead of 220) and sheng-gpu-dcvs-boost-ms=1000 (the top level for 1 s after a touch, the
+// reference board's value, so a fling's momentum is drawn fast too): salami drew about 17 frames a second under a finger (diag 2026-12-04).
+// sheng-backlight=2: panel brightness by DCS 0x51 through DSI0 (AstonPanel.cpp, salami's AMB670YF07 levels).
+// appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

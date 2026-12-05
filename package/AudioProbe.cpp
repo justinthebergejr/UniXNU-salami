@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Speaker playback on the sheng board (boot argument sheng-audio, bits: 1 serve, 2 play a test tone first, 4 bring up the microphone
-// path, 8 press the power button once at 150 s for the lock sound; needs sheng-adsp=2). One kernel thread brings the path up in order:
+// path, 8 press the power button once at 150 s for the lock sound, 16 no CS35L43 amplifiers (salami); needs sheng-adsp=2). One kernel thread brings the path up in order:
 //   1  pass-through stream mapping in the apps SMMU for the DSP's audio streams, and the DSP's period buffers
 //   2  pins: secondary MI2S to the LPASS function, the two amplifier I2C buses, the shared amplifier reset (low 2 ms, then high)
 //   3  QUP clocks and the two GENI I2C engines (QUP1 SE5, QUP2 SE0) at 400 kHz from the 19.2 MHz DFS level
@@ -322,6 +322,10 @@ bool setupPins() {
         return gAudio.pins[gAudio.pinCount++].va;
     };
     for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 3u << 6);}
+    // salami (sheng-audio bit 16): the secondary MI2S pins are the same (OnePlus kalama-pinctrl i2s1, gpio121-124), but the amplifiers
+    // are two NXP TFA98xx at 0x34/0x35 on QUP SE6 with reset gpio50, not the reference board's CS35L43s: their I2C pins and reset stay
+    // untouched.
+    if (gAudio.mode & 16) return true;
     for (unsigned g : kI2cPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 2u << 2 | 0u << 6 | 3u);}
     uintptr_t reset = pin(kResetPin);
     if (!reset) return false;
@@ -1088,10 +1092,12 @@ void audioThread(void *, wait_result_t) {
     stage(20);
     if (!setupPins()) {fail(20); return;}
     stage(30);
-    if (!setupClocks()) {fail(30); return;}
-    if (!setupBus(0) || !setupBus(1)) {fail(31); return;}
-    stage(40);
-    if (!setupAmps()) {fail(40); return;}
+    if (!(gAudio.mode & 16)) {   // salami: no CS35L43 amplifiers (no amplifier is powered; the DSP path and the service still run)
+        if (!setupClocks()) {fail(30); return;}
+        if (!setupBus(0) || !setupBus(1)) {fail(31); return;}
+        stage(40);
+        if (!setupAmps()) {fail(40); return;}
+    }
     stage(50);
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr);
@@ -1149,7 +1155,7 @@ extern "C" int sheng_audio_request(uint32_t selector) {
 
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("sheng-audio", &mode, sizeof mode) || !mode || mode > 15 || native_audio_stats[0]) return;
+    if (!PE_parse_boot_argn("sheng-audio", &mode, sizeof mode) || !mode || mode > 31 || native_audio_stats[0]) return;
     gAudio.mode = mode;
     gAudio.toneMs = (mode & 2) ? 1500 : 0;
     gAudio.atten = 30;

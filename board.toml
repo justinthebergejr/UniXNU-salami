@@ -146,11 +146,21 @@ kernel_args = [
   "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-edge=1", "sheng-data-persist=2",
   # salami milestone 3: aston's GPU arguments (this phone's ZAP pinned in scripts/data/aston-gpu-inputs.json).
   # salami bring-up: BootLog rows of the sys and power groups (GPU, CPU, storage state) in the log at the end of unixnu.
-  "log-sys=1", "log-power=1", "log-input=1",
+  "log-sys=1", "log-power=1",
+  # The diagnostic run (sheng-diag=1 sheng-diag-export=300, 2026-12-04) showed 1.5-2 cores in use while typing, not saturation.
+  "log-wifi=1", "log-audio=1",
   # salami milestone 2: S3908 on bit-banged I2C (package/TouchProbe.cpp, sheng-touch-chip=3908); contacts go to ShengHidInput.
   "sheng-touch=4", "sheng-touch-chip=3908", "sheng-touch-hid=1",
-  "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1", "sheng-cpufreq=4",
-  "sheng-cpufreq-boost-ms=80", "sheng-cpufreq-frame-ms=0",
+  "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1",
+  # Scaled presentation (unixnu-patches/GopFramebuffer, AdrenoMetal 0002): iOS draws 1320x2946 (440x982 points @3x, the panel's
+  # aspect at the iPhone 16 Pro Max width) and the GPU resamples each frame to the 1080x2412 scanout. 1320x2868 (the 16 Pro Max's own
+  # size) was tried for the keyboard layout loop and did not change it (2026-12-04). Drop both to draw 1:1.
+  "fb-logical-w=1320", "fb-logical-h=2946",
+  # Radios, battery and USB, as on the reference board (same SoC wiring on salami: WCN7850 on PCIe0 with WL_EN gpio80, Bluetooth
+  # on UART14 with BT_EN gpio81, ADSP battery manager over PMIC GLINK, DWC3). sheng-adsp=2 also starts the battery (BatteryProbe).
+  # log-audio carries the [adsp] rows; the line has a 1000-byte limit, so log-input/display/gpu are off (add back when needed).
+  "sheng-adsp=2", "sheng-wifi=5", "sheng-bluetooth=1", "sheng-usb=1", "sheng-cpufreq=4",
+  "sheng-cpufreq-boost-ms=300", "sheng-cpufreq-frame-ms=0",
   "no-lc=1", "vsync=60", "vsync-fixed=1", "sheng-disable-watchdogd=1", "sheng-lite=1",
 ]
 
@@ -171,15 +181,33 @@ gpu_addon = true    # salami: on with the phone's own ZAP image (2026-12-04)
 # Owner overlays of sealed system files, made from the OS image into the GPU addon (unixnu-patches/0003): configd's InterfaceNamer
 # with short wait timeouts, which the kernel mounts over its bundle (patches/xnu-12377/aston-interface-namer-overlay.patch).
 overlay_tool = "scripts/aston-runtime-overlays.py"
-# salami first boot: no Wi-Fi userspace. build-boot-runtime.py layers it onto the GPU addon, which is off here (CI 47268324283
-# failed in addon-add-dir.py with the addon path None), and the kernel carries no Wi-Fi stack. Restore aston's four lines with the
-# Wi-Fi milestone: wifi_tool = "scripts/build-wifi-userspace.py", wifi_target = "ios27", wifi_launchd_cache = true,
-# wifi_bin_prefix = "wifi-bin". overlay_tool and launchd_job_device_tree below also act only through the addon (no-ops until then).
+# Wi-Fi and Bluetooth userspace (2026-12-04, the reference board's lines): wpa_supplicant and the WCN7850 firmware of
+# firmware/wcn7850 (manifest pinned, blobs fetched, not committed), the patched bluetoothd and BlueTool with firmware/bluetooth's
+# pinned WCN7850 firmware, all layered onto the GPU addon. The kernel's Wi-Fi stack needs ASTON_WIFI=1 (tools/build-local.sh sets it).
+wifi_tool = "scripts/build-wifi-userspace.py"
+wifi_target = "ios27"
+wifi_launchd_cache = true
+wifi_bin_prefix = "wifi-bin"
+bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+bluetooth_target = "ios27"
+# The audio server plug-in (hal/, scripts/build-sheng-audio-hal.py) in the addon, mounted over the HAL plug-in directory
+# (patches/xnu*/zzyd-sheng-audio-addon-mount.patch); BTAudioHALPlugin is carried along so Bluetooth audio stays listed.
+# OFF (2026-12-04): with this overlay, audiomxd's Bluetooth plug-in restarted its XPC listeners ~500 times a second ("listener failed
+# to activate: Operation already in progress"), audiomxd hit its memory limit and was killed, the keyboard stopped appearing and
+# VirtualAudio stayed in its AllowOnlyNull mode anyway. Restore the three lines (and sheng-audio=17 in BootWatchdogPolicy.c) once
+# VirtualAudio's start-up is understood.
+# audio_tool = "scripts/build-sheng-audio-hal.py"
+# audio_target = "arm64e-apple-ios27.0"
+# audio_system_plugins = ["BTAudioHALPlugin.driver"]
 # launchd loads spaceattributiond (Settings > iPhone Storage sizes) only where the device tree has /filesystems e-apfs. That property
 # also turns on Enhanced APFS in the APFS kext (new volume format, volume fixups at mount, metadata crypto), so the board does not
 # set it; the merged cache drops the requirement for this job instead (unixnu-patches/0004). Boot 9: "Service cannot be loaded on
 # this hardware", every lookup of com.apple.spaceattributiond failed and Settings read Zero KB.
 launchd_job_device_tree = ["com.apple.spaceattributiond"]
+# AppSync (scripts/appsync of UniXNU): its BacklightMode.m makes backboardd pick the physical brightness control. With vmm-present,
+# CoreBrightness otherwise selects VMBLControl and drops every request (kernel log 2026-12-04: L req=0, panel sent=0 while the slider
+# moved). It also lets user apps install. Turned on by appsync=1 (package/BootWatchdogPolicy.c); appsync=0 in the menu turns it off.
+appsync = true
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
 FORCE_SOFTWARE_RENDERER = "0"
@@ -194,7 +222,11 @@ confirm_args = ["data-reset=1", "data-reset=2"]
 
 [payload.adt]
 chip_id = "8142"
-owned_memory_size = "0x130000000"
+# iOS's RAM: the reference board's 4.75 GiB (0x130000000) left iOS 27 under steady memory pressure here (log untagged-15aa4ef7:
+# idle apps reaped all boot, SpringBoard killed at its high-water limit, the keyboard's InputUI starved). 8 GiB is a real iPhone 16
+# Pro Max and the largest window DarwinBoot takes, but with 8 GiB (window at 0x8c0004000) the kernel never drew its boot screen after
+# the hand-off (2026-12-04). 6 GiB is what the reference board's macOS profile runs with.
+owned_memory_size = "0x180000000"
 packed_data_ramdisk = true
 persistent_data = true
 unique_chip_id = "required"
@@ -219,12 +251,12 @@ artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
-# salami experiment (2026-12-04): the profile's 2868 class (iPhone 16 Pro Max, 440x956 points) lays the status bar, safe areas and dock
-# out for a larger screen than the 360x804 points shown here (the status bar clock had no room beside the island, the dock sat low).
-# 2436 is the closest real geometry (iPhone X/XS/11 Pro, 375x812 points @3x, notch); island-notch-location 0 drops the island.
-# Remove both lines to return to the profile's values.
-artwork-device-subtype = 2436
-island-notch-location = 0
+
+[adt.product.bytes]
+# The screen's corner radius in points (u32 radius, u32 1): the profile's 62 is the iPhone 16 Pro Max's. The OnePlus 11's corners are
+# tighter, and with 62 an app's launch zoom left the wallpaper showing in all four corners (2026-12-04). 36 is a first estimate (about
+# 89 scanout pixels after the 1320 -> 1080 scaling); adjust until the zoom's corners meet the glass.
+display-corner-radius = "2400000001000000"
 
 [adt.defaults.u32]
 sleep-disabled = 1

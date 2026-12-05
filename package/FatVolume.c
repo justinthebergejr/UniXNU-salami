@@ -28,7 +28,9 @@ int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context)
         return FatNotFat;
     const uint64_t root_sectors = ((uint64_t)root * 32 + bps - 1) / bps;
     const uint64_t data_sector = reserved + (uint64_t)fats * fat_sectors + root_sectors;
-    if (total <= data_sector || (uint64_t)total * bps > size) return FatNotFat;
+    /* The boot sector may claim more sectors than the partition holds: the OnePlus 11's modem_a is 300 MiB with a 320 MiB FAT16
+     * (81920 sectors of 4096 bytes), which Linux mounts. The tables and the root must fit; a read past the end fails (vread). */
+    if (total <= data_sector || data_sector * bps > size) return FatNotFat;
     const uint64_t clusters = (total - data_sector) / spc;
     if (clusters < 4085) return FatNotFat;  /* FAT12 */
     v->fat32 = clusters >= 65525;

@@ -22,6 +22,15 @@ if [ "${1:-}" != "--no-build" ]; then
   [ "$(stat -f %m "$WORK/payload/payload.img")" -ge "$start" ] || { echo "payload.img was not rebuilt; stopping"; exit 1; }
 fi
 
+say "boot menu switches"
+# Each entry boots the same image with one more feature switched off (a KEY=0 on the command line beats the built-in argument), so a
+# stacked build that misbehaves is narrowed down on the phone, without a rebuild.
+python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 \
+  --variant 'v-noappsync|iOS - no AppSync (brightness)|appsync=0 !log-audio' \
+  --variant 'v-nobacklight|iOS - no brightness driver|sheng-backlight=0 !log-audio' \
+  --variant 'v-safe|iOS - safe (no AppSync, brightness, Wi-Fi log)|appsync=0 sheng-backlight=0 sheng-touch-us=3 !log-audio !log-wifi' \
+  | tail -1
+
 say "root image with the payload"
 cd "$UX"
 ./unixnu build userdata --object OS.vroot="$DEV/out/salami/vroot/OS.vroot" --object SystemOS.vroot="$DEV/out/salami/vroot/SystemOS.vroot" \

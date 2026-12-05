@@ -590,7 +590,11 @@ void i2cLine(uintptr_t pin, bool high) {
     wr32(pin, 0, high ? 3u : (3u | 1u << 9));
 }
 bool i2cLevel(uintptr_t pin) {return rd32(pin, 4) & 1;}
-void i2cDelay() {ioDelayUs(nullptr, 3);}
+// The half-period's delay: 3 us brought the S3908 up (about 50 kHz with the register writes); a 64-byte report then took about 10 ms of
+// a busy CPU, and at the controller's 190 reports a second the touch thread held a whole core while a finger was down (diag 2026-12-04).
+// Reports are read at 1 us (sheng-touch-us sets it, 1..10); any transfer that fails at the short delay goes back to 3 us for good.
+unsigned gI2cUs = 3;
+void i2cDelay() {ioDelayUs(nullptr, gI2cUs);}
 bool i2cClockHigh(uintptr_t scl) {
     i2cLine(scl, true);
     for (unsigned i = 0; i < 4000; ++i) {if (i2cLevel(scl)) return true; ioDelayUs(nullptr, 5);}   // clock stretching, 20 ms
@@ -655,6 +659,7 @@ int i2cRead(Session &s, uint8_t *buf, size_t len) {
     for (size_t i = 0; !rc && i < len; ++i) if (!i2cReceive(sda, scl, buf + i, i + 1 < len)) rc = -5;
     i2cStop(sda, scl);
     i2cRing(s, true, buf, len, rc);
+    if (rc && gI2cUs < 3) gI2cUs = 3;   // too fast for this bus: back to the slow clock for good
     return rc;
 }
 int i2cWrite(Session &s, const uint8_t *buf, size_t len) {
@@ -839,6 +844,7 @@ static void s3908Loop(Session &s, unsigned stage) {
     unsigned pollOnly = 0;
     PE_parse_boot_argn("sheng-touch-poll", &pollOnly, sizeof pollOnly);
     const bool irqArmed = !pollOnly && armTouchIrq(s);
+    {unsigned us = 1; PE_parse_boot_argn("sheng-touch-us", &us, sizeof us); gI2cUs = us >= 1 && us <= 10 ? us : 1;}   // reports: the fast clock
     uint32_t seen = gTouchIrqEvents, lastReport = touchMs();
     bool down = false;
     unsigned rowTick = 0, failures = 0;

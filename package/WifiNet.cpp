@@ -207,7 +207,24 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+// salami (syslog 2026-12-04): wifid logged "APPLE80211_M_SCAN_DONE is not expected while there is no command pending" and its auto-join
+// scans "succeeded" in 15-70 ms with no results, so it never rejoined a known network. Two causes: a scan nobody asked for (the auto
+// join thread below, a scan still running from an earlier request) finished and its event ended the daemon's next request early, with
+// results already older than the request's maxAge. Now a completion is reported only while a request waits, and a request that arrives
+// while the radio is still scanning gets a fresh scan once the running one finishes (started from a thread call, not this callback).
+unsigned gRescan;
+thread_call_t gRescanCall;
+void rescan(thread_call_param_t, thread_call_param_t) {
+  if (nw_wifi_scan(nullptr, 0)) {__atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);}
+}
+void on_scan_done() {
+  gScanCursor = 0;
+  if (!__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) return;   // nobody waits for this scan: its results are kept, no event
+  if (__atomic_exchange_n(&gRescan, 0u, __ATOMIC_ACQ_REL)) {
+    if (gRescanCall) {thread_call_enter(gRescanCall); return;}   // allocated by the request (this callback does not allocate)
+  }
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); post_event(kEvScanDone, nullptr, 0);
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -384,7 +401,10 @@ void fill_channel(channel &c, uint32_t mhz) {
 void fill_result(scan_result &r, const nw_bss_info &b) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
   r.beacon_interval = b.beacon_int; r.capability = b.caps; memcpy(r.bssid, b.bssid, 6); r.ssid_length = b.ssid_len; memcpy(r.ssid, b.ssid, 32);
-  r.age_ms = b.age_ms; r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
+  // salami (syslog 2026-12-04): the module's ages were ~150 s on results the daemon had just been handed (its own scan cache kept
+  // them), so its auto-join dropped every network by maxAge ("All scan results are filtered out") and never rejoined, while a join from
+  // Settings worked. A record handed out is from the newest scan: age 0, and the daemon ages its cached copy itself.
+  r.age_ms = 0; (void)b.age_ms; r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
   r.rate_count = 0;
 }
 int copy_out(const apple80211req &rq, const void *src, size_t size) {
@@ -467,6 +487,11 @@ int apple80211(bool set, apple80211req &rq) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) {   // a scan is running: this request gets the next one, started when it ends
+        if (!gRescanCall) gRescanCall = thread_call_allocate(rescan, nullptr);
+        __atomic_store_n(&gRescan, 1u, __ATOMIC_RELEASE); gResultsShown = 0;
+        static unsigned joined; if (++joined <= 8 || joined % 64 == 0) log(6, "wifi-net: scan %u requested while scanning: queued", joined);
+        return 0; }
       gScanning = 1; gScanCursor = 0; gResultsShown = 0;
       int result = nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }

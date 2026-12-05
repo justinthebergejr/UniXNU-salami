@@ -1,0 +1,231 @@
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -56,6 +56,7 @@
+         if (!ready()) return kBadScanout;
+         if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame);
+         if (frame.format != NGP_BGRX8888) return kBadFrame;
++        if (frame.width != scanout_.width || frame.height != scanout_.height) return scale(frame);
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+             frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||
+@@ -106,6 +107,35 @@
+         [commands waitUntilCompleted];
+         return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
+     }
++    // Scaled presentation (the display driver's fb-logical): a BGRX frame larger than the scanout, resampled bilinearly into it by
++    // scanout_scale, one thread per scanout pixel. Only downscaling, and only to keep the aspect within a few percent.
++    Result scale(const Frame &frame) {
++        const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
++        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
++            frame.width < scanout_.width || frame.height < scanout_.height || frame.width > 4 * scanout_.width ||
++            frame.height > 4 * scanout_.height || frame.stride < row || (frame.stride & 3) || (scanout_.stride & 3) ||
++            frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
++        if (!pipeline(scale_, scaleFailed_, @"scanout_scale")) return kNoResource;
++        id<MTLBuffer> source = sourceFor(frame);
++        if (!source) return kNoResource;
++        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
++        id<MTLComputeCommandEncoder> encoder = commands ? [commands computeCommandEncoder] : nil;
++        if (!encoder) return kNoResource;
++        const uint32_t params[4] = {scanout_.width, scanout_.height, (uint32_t)(frame.stride / 4), (uint32_t)(scanout_.stride / 4)};
++        const uint32_t steps[4] = {frame.width, frame.height, (uint32_t)(((uint64_t)frame.width << 16) / scanout_.width),
++                                   (uint32_t)(((uint64_t)frame.height << 16) / scanout_.height)};
++        [encoder setComputePipelineState:scale_];
++        [encoder setBuffer:source offset:0 atIndex:0];
++        [encoder setBuffer:target_ offset:0 atIndex:1];
++        [encoder setBytes:steps length:sizeof steps atIndex:2];
++        [encoder setBytes:params length:sizeof params atIndex:3];
++        [encoder dispatchThreadgroups:MTLSizeMake((scanout_.width + 15) / 16, (scanout_.height + 7) / 8, 1)
++                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        [encoder endEncoding];
++        [commands commit];
++        [commands waitUntilCompleted];
++        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++    }
+     // A half-float frame: one thread per pixel, 16 x 8 threads a group (the kernel skips threads past the edges).
+     Result convert(const Frame &frame) {
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 8;
+@@ -187,8 +217,8 @@
+     Scanout scanout_;
+     id<MTLCommandQueue> queue_;
+     id<MTLBuffer> target_;
+-    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil;
+-    bool convertFailed_ = false, opaqueFailed_ = false;
++    id<MTLComputePipelineState> convert_ = nil, opaque_ = nil, scale_ = nil;
++    bool convertFailed_ = false, opaqueFailed_ = false, scaleFailed_ = false;
+     id<MTLBuffer> tables_[2] = {nil, nil};
+     Source sources_[kSources] = {};
+     uint64_t uses_ = 0;
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -99,7 +99,7 @@
+             stats_->totalMs += stats_->lastMs;
+         }
+         stats_->lastResult = (int)r;
+-        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
++        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && swap.width == scanout_.width && swap.height == scanout_.height && stats_->verified < 4) verify(swap);
+         note(0x6731);   // the GPU copy returned
+         const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
+--- a/shaders/scanout_convert.ll
++++ b/shaders/scanout_convert.ll
+@@ -106,10 +106,152 @@
+   ret void
+ }
+ 
++; Scaled presentation (fb-logical): a BGRX frame larger than the scanout, resampled bilinearly to it, alpha 0xff.
++;   kernel void scanout_scale(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint4 &q [[buffer(2)]],
++;                             constant uint4 &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]])
++; p: scanout width, height, source row pitch in words, destination row pitch in words.
++; q: source width, height, horizontal and vertical step in 16.16 source pixels per scanout pixel. Integer only: packed lerps of
++; red/blue and green with 8-bit weights.
++define void @scanout_scale(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %q, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %w = load i32, ptr addrspace(2) %p, align 16
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %ss = load i32, ptr addrspace(2) %pss, align 8
++  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %ds = load i32, ptr addrspace(2) %pds, align 4
++  %sw = load i32, ptr addrspace(2) %q, align 16
++  %qh = getelementptr inbounds i32, ptr addrspace(2) %q, i64 1
++  %sh = load i32, ptr addrspace(2) %qh, align 4
++  %qkx = getelementptr inbounds i32, ptr addrspace(2) %q, i64 2
++  %kx = load i32, ptr addrspace(2) %qkx, align 8
++  %qky = getelementptr inbounds i32, ptr addrspace(2) %q, i64 3
++  %ky = load i32, ptr addrspace(2) %qky, align 4
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %x, %w
++  %iny = icmp ult i32 %y, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %xa = mul i32 %x, %kx
++  %xh = lshr i32 %kx, 1
++  %xb = add i32 %xa, %xh
++  %xlo = icmp ult i32 %xb, 32768
++  %xb2 = sub i32 %xb, 32768
++  %xs = select i1 %xlo, i32 0, i32 %xb2
++  %x0r = lshr i32 %xs, 16
++  %xf8 = lshr i32 %xs, 8
++  %xf = and i32 %xf8, 255
++  %xnf = sub i32 256, %xf
++  %xm = sub i32 %sw, 1
++  %x0c = icmp ugt i32 %x0r, %xm
++  %x0 = select i1 %x0c, i32 %xm, i32 %x0r
++  %x1r = add i32 %x0, 1
++  %x1c = icmp ugt i32 %x1r, %xm
++  %x1 = select i1 %x1c, i32 %xm, i32 %x1r
++  %ya = mul i32 %y, %ky
++  %yh = lshr i32 %ky, 1
++  %yb = add i32 %ya, %yh
++  %ylo = icmp ult i32 %yb, 32768
++  %yb2 = sub i32 %yb, 32768
++  %ys = select i1 %ylo, i32 0, i32 %yb2
++  %y0r = lshr i32 %ys, 16
++  %yf8 = lshr i32 %ys, 8
++  %yf = and i32 %yf8, 255
++  %ynf = sub i32 256, %yf
++  %ym = sub i32 %sh, 1
++  %y0c = icmp ugt i32 %y0r, %ym
++  %y0 = select i1 %y0c, i32 %ym, i32 %y0r
++  %y1r = add i32 %y0, 1
++  %y1c = icmp ugt i32 %y1r, %ym
++  %y1 = select i1 %y1c, i32 %ym, i32 %y1r
++  %ss64 = zext i32 %ss to i64
++  %y0_64 = zext i32 %y0 to i64
++  %y1_64 = zext i32 %y1 to i64
++  %r0 = mul i64 %y0_64, %ss64
++  %r1 = mul i64 %y1_64, %ss64
++  %p00_c = zext i32 %x0 to i64
++  %p00_i = add i64 %r0, %p00_c
++  %p00_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p00_i
++  %p00 = load i32, ptr addrspace(1) %p00_p, align 4
++  %p01_c = zext i32 %x1 to i64
++  %p01_i = add i64 %r0, %p01_c
++  %p01_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p01_i
++  %p01 = load i32, ptr addrspace(1) %p01_p, align 4
++  %p10_c = zext i32 %x0 to i64
++  %p10_i = add i64 %r1, %p10_c
++  %p10_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p10_i
++  %p10 = load i32, ptr addrspace(1) %p10_p, align 4
++  %p11_c = zext i32 %x1 to i64
++  %p11_i = add i64 %r1, %p11_c
++  %p11_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p11_i
++  %p11 = load i32, ptr addrspace(1) %p11_p, align 4
++  %t_arb = and i32 %p00, 16711935
++  %t_brb = and i32 %p01, 16711935
++  %t_ag = and i32 %p00, 65280
++  %t_bg = and i32 %p01, 65280
++  %t_rb1 = mul i32 %t_arb, %xnf
++  %t_rb2 = mul i32 %t_brb, %xf
++  %t_rb3 = add i32 %t_rb1, %t_rb2
++  %t_rb4 = lshr i32 %t_rb3, 8
++  %t_rb = and i32 %t_rb4, 16711935
++  %t_g1 = mul i32 %t_ag, %xnf
++  %t_g2 = mul i32 %t_bg, %xf
++  %t_g3 = add i32 %t_g1, %t_g2
++  %t_g4 = lshr i32 %t_g3, 8
++  %t_g = and i32 %t_g4, 65280
++  %t = or i32 %t_rb, %t_g
++  %u_arb = and i32 %p10, 16711935
++  %u_brb = and i32 %p11, 16711935
++  %u_ag = and i32 %p10, 65280
++  %u_bg = and i32 %p11, 65280
++  %u_rb1 = mul i32 %u_arb, %xnf
++  %u_rb2 = mul i32 %u_brb, %xf
++  %u_rb3 = add i32 %u_rb1, %u_rb2
++  %u_rb4 = lshr i32 %u_rb3, 8
++  %u_rb = and i32 %u_rb4, 16711935
++  %u_g1 = mul i32 %u_ag, %xnf
++  %u_g2 = mul i32 %u_bg, %xf
++  %u_g3 = add i32 %u_g1, %u_g2
++  %u_g4 = lshr i32 %u_g3, 8
++  %u_g = and i32 %u_g4, 65280
++  %u = or i32 %u_rb, %u_g
++  %v_arb = and i32 %t, 16711935
++  %v_brb = and i32 %u, 16711935
++  %v_ag = and i32 %t, 65280
++  %v_bg = and i32 %u, 65280
++  %v_rb1 = mul i32 %v_arb, %ynf
++  %v_rb2 = mul i32 %v_brb, %yf
++  %v_rb3 = add i32 %v_rb1, %v_rb2
++  %v_rb4 = lshr i32 %v_rb3, 8
++  %v_rb = and i32 %v_rb4, 16711935
++  %v_g1 = mul i32 %v_ag, %ynf
++  %v_g2 = mul i32 %v_bg, %yf
++  %v_g3 = add i32 %v_g1, %v_g2
++  %v_g4 = lshr i32 %v_g3, 8
++  %v_g = and i32 %v_g4, 65280
++  %v = or i32 %v_rb, %v_g
++  %px = or i32 %v, -16777216
++  %x64 = zext i32 %x to i64
++  %y64 = zext i32 %y to i64
++  %ds64 = zext i32 %ds to i64
++  %drow = mul i64 %y64, %ds64
++  %di = add i64 %drow, %x64
++  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
++  store i32 %px, ptr addrspace(1) %dp, align 4
++  br label %done
++
++done:
++  ret void
++}
++
+ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+-!air.kernel = !{!9, !22}
++!air.kernel = !{!9, !22, !26}
+ !air.compile_options = !{!17, !18}
+ !llvm.ident = !{!19}
+ !air.version = !{!20}
+@@ -141,3 +283,6 @@
+ !23 = !{!12, !13, !25, !24}
+ !24 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+ !25 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p"}
++!26 = !{ptr @scanout_scale, !10, !27}
++!27 = !{!12, !13, !28, !15, !16}
++!28 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"q"}

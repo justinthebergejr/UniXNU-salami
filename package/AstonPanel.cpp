@@ -29,7 +29,7 @@ constexpr uint32_t kHwVersion = 0x000, kCtrl = 0x004, kActiveV = 0x028, kDmaCtrl
                    kSwTrigger = 0x090, kScheduleCtrl = 0x100, kScheduleCtrl2 = 0x104, kIntCtrl = 0x110, kTpgCtrl = 0x15c, kTpgInit = 0x17c,
                    kTpgFifoReset = 0x1ec;
 constexpr uint32_t kCtrlVideo = 1u << 1, kCtrlCommand = 1u << 2;
-constexpr uint32_t kMaxLevel = 4094, kTimeoutUs = 50000;
+constexpr uint32_t kMaxLevel = 4095, kTimeoutUs = 50000;   // salami's AMB670YF07: 1..4095
 
 IOMemoryMap *gMap;
 volatile uint32_t *gDsi;
@@ -104,11 +104,11 @@ extern "C" int aston_panel_open(void) {
 extern "C" int aston_panel_level(uint32_t level) {
     if (!gDsi) return -1;
     if (level > kMaxLevel) level = kMaxLevel;
-    const uint32_t page[2] = {longHeader(4), 0xffu | 0x08u << 8 | 0x38u << 16 | 0x00u << 24};
+    // salami: the OnePlus 11's Samsung AMB670YF07 (dsi-panel-samsung-amb670yf07-fs-1440-3216-dsc-cmd.dtsi, OnePlusOSS sm8550) takes
+    // 51 hi lo on its default page (bl_ctrl_dcs, bl-inverted-dbv, levels 1..4095, normal range 1..2047, default 1433): no page select.
     const uint32_t brightness[2] = {longHeader(3), 0x51u | ((level >> 8) & 0xffu) << 8 | (level & 0xffu) << 16 | 0xffu << 24};
     IOLockLock(gLock);
-    int rc = sendPacket(page, 2);
-    if (!rc) rc = sendPacket(brightness, 2);
+    int rc = sendPacket(brightness, 2);
     IOLockUnlock(gLock);
     if (!rc) aston_panel_stats[9] = (int32_t)level;
     return rc;

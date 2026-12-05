@@ -1,0 +1,24 @@
+--- a/scripts/appsync/build.py
++++ b/scripts/appsync/build.py
+@@ -3,6 +3,7 @@
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import plistlib
+ import re
+@@ -67,6 +68,13 @@
+     output.mkdir(parents=True, exist_ok=True)
+     (output / 'report.json').unlink(missing_ok=True)
+     # Preflight every input before creating executable outputs.
++    # UNIXNU_APPSYNC_LEARN=1: an OS image whose executables differ from the iPadOS pins (salami: the iPhone17,2 image of the same
++    # build) is taken as it is; the hashes it had are recorded in the report and printed, so they can be pinned.
++    global PINS
++    if os.environ.get('UNIXNU_APPSYNC_LEARN') == '1':
++        PINS = {source: (dest, sha(os_root / source)) for source, (dest, pin) in PINS.items()}
++        for source, (dest, pin) in PINS.items():
++            print(f'AppSync pin (learned): {source} {pin}')
+     patched = {dest: add_dylib((os_root / source).read_bytes(), DYLIB, pin)
+                for source, (dest, pin) in PINS.items()}
+     with tempfile.TemporaryDirectory(prefix='build-', dir=output) as temporary:

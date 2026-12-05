@@ -59,7 +59,7 @@ constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 
 uint32_t kMaxLevel = 2047;
 // sheng-backlight=2 (aston): the level goes to the panel as a DCS command (AstonPanel.cpp) on the work loop instead of to the I2C engines.
 bool gPanel = false;
-constexpr uint32_t kPanelMaxLevel = 3349, kPanelDefaultLevel = 1638;
+constexpr uint32_t kPanelMaxLevel = 2047, kPanelDefaultLevel = 1433;   // salami: the AMB670YF07's normal range and default
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gGcc, gSe[2];
 volatile uint32_t gIrqStatus[2];

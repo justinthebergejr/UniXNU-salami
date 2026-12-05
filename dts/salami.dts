@@ -15,8 +15,18 @@
     wlan {
         compatible = "qcom,wcn7850";
         unixnu,adt-name = "wlan";
-        // salami first boot: Wi-Fi off until the WCN7850 wiring and board data are measured on this phone.
-        status = "disabled";
+        status = "okay";
+    };
+
+    // Bluetooth on UART14 (QUP2 SE6), BT_EN gpio81: Qualcomm's kalama reference wiring, which OnePlus keeps (kalama-bt.dtsi,
+    // no salami override), the same as the reference board.
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn7850-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
     };
 
     // Handoff window as on the reference board: DarwinBoot owns its kernel window through UEFI AllocatePages (owned_memory_size).

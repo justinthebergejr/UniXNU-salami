@@ -10,23 +10,52 @@ drivers address them by those names. aston's own README is kept as `README-aston
 
 **Experimental.** iOS here runs with Apple's security model largely switched off. Use a spare phone and keep nothing personal on it.
 
-## Status (2026-12-04)
+## Status (2026-12-05)
 
-iOS boots to the home screen and is usable by touch. Apps open, Settings works, Data persists across boots, shutdown works.
+iOS boots to the home screen and is usable by touch. Apps open, Settings works, Wi-Fi browses, Bluetooth accessories pair, the
+battery shows its level, the Mac pairs over USB, and Data persists across boots.
 
 | Area | State | Notes |
 | --- | --- | --- |
-| Boot (firmware, menu, kernel) | Works | Mu-Silicium `salamiPkg` + UniXNU, `fastboot boot` (RAM only) |
-| Root filesystem | Works | OS and SystemOS windows on `unixnu`, verified block by block against the signed policies |
-| Data volume | Works | 14 GiB, persistent in the `unixnu` store window |
-| GPU and Metal | Works | Adreno 740 with this phone's own ZAP shader; stock wallpaper, glass UI |
-| Touch | Works | Synaptics S3908 on bit-banged I2C, multi-touch, full panel range |
-| Buttons | Works | Power, volume up/down (not swapped) |
-| Shutdown | Works | Restart lands in Android (the iOS image is only in RAM) |
-| Display geometry | Partial | 1080x2412 firmware framebuffer at 3x = 360x804 points; no status bar clock, small widgets (see below) |
-| Brightness | No | Panel stays at the boot loader's level |
-| Wi-Fi, Bluetooth, audio, battery, USB | No | Off in this build |
-| Real-time clock | No | Date and time start at a fixed value |
+| Boot (firmware, menu, kernel) | Works | Mu-Silicium `salamiPkg` + UniXNU, `fastboot boot` (RAM only); the menu carries switch-off entries (below) |
+| Root filesystem, Data | Works | OS and SystemOS windows on `unixnu`, verified against the signed policies; Data 14 GiB, persistent |
+| RAM | 6 GiB | `owned_memory_size = 0x180000000`. 8 GiB passed DarwinBoot but the kernel stalled right after the hand-off |
+| GPU and Metal | Works | Adreno 740 with this phone's own ZAP shader; GPU floor 401 MHz, 1 s touch boost |
+| Display geometry | Works | iOS draws 1320x2946 (440x982 points, the 16 Pro Max width) and the GPU scales it to the 1080x2412 scanout |
+| Touch | Works | Synaptics S3908 on bit-banged I2C (1 us half period, falls back to 3 us on any error), multi-touch |
+| Buttons | Works | Power, volume up/down |
+| Battery, charging | Works | ADSP battery manager over PMIC GLINK (`sheng-adsp=2`); charging shows after a short delay |
+| USB | Works | DWC3 at USB 2.0 (the 11 has no SuperSpeed retimer); the Mac asks to trust the phone; `idevicesyslog` works |
+| Wi-Fi | Partial | WCN7850 (ath12k): scans, joins from Settings, browses. Does not rejoin known networks on its own yet |
+| Bluetooth | Works | WCN7850 on UART14: AirPods pair (AAC-ELD stream set up), mouse works (through AssistiveTouch, as on any iPhone) |
+| Brightness | Works | DCS 0x51 to the AMB670YF07 over DSI0 (`sheng-backlight=2`) + AppSync's backboardd tweak (below) |
+| Keyboard | Partial | Types normally once Wi-Fi is up; before that it re-lays itself out every few ms (dictation's network check) |
+| Audio | No | VirtualAudio never finishes starting (`AllowOnlyNull`), so no route, not even AirPods; the audio overlay is off (below) |
+| Shutdown | Partial | Panics at the very end (`initproc exited ... subcode 0xa`); hold power |
+| Real-time clock, haptics, camera, cellular | No | |
+
+## What runs where
+
+- **Built-in boot arguments.** The boot line has a 1000-byte limit and is full. Board-wide switches live in
+  `PE_builtin_boot_args` (`package/BootWatchdogPolicy.c`): `appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4
+  sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 ...`. An argument on the boot line wins, so `name=0` there turns one off.
+- **Boot menu switches.** `tools/deploy.sh` runs `tools/salami-menu.py`, which adds entries that boot the same image with a feature
+  off: *no AppSync (brightness)*, *no brightness driver*, *safe*. A stacked build that misbehaves is narrowed down on the phone
+  without a rebuild.
+- **AppSync** (UniXNU `scripts/appsync`) is on for its `BacklightMode.m`: with `vmm-present`, CoreBrightness otherwise selects
+  VMBLControl and drops every brightness request. It is pinned to the iPadOS binaries; `UNIXNU_APPSYNC_LEARN=1`
+  (`unixnu-patches/0005`, set by `tools/build-local.sh`) takes the iPhone17,2 ones of the same build and prints their hashes.
+  It also lets unsigned user apps install.
+- **Wi-Fi firmware** comes from linux-firmware (`firmware/wcn7850/manifest.json`; the blobs are fetched, not committed):
+  ```sh
+  cd firmware/wcn7850 && for n in amss.bin m3.bin board-2.bin; do
+    curl -fL -o $n "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/ath12k/WCN7850/hw2.0/$n?h=20261019"; done
+  ```
+  Bluetooth's comes from the reference board's pins (`firmware/bluetooth/manifest.json`, fetched by the build).
+- **Changes to UniXNU** are patches applied to the `../UniXNU-ci` worktree: `unixnu-patches/000*.patch` (iOS 27 profile, AppSync
+  pins), `unixnu-patches/GopFramebuffer/` (logical display size), `unixnu-patches/AdrenoMetal/0002` (the GPU scaling kernel).
+  Changes to the driver checkouts are in `drivers/patches/` (QcomDwc3: take over the firmware's SMMU stream match), applied by
+  `scripts/fetch-aston-drivers.sh`. A worktree prepared before a patch was added needs it applied by hand (or a fresh `--setup`).
 
 ## Hardware
 
@@ -37,6 +66,10 @@ iOS boots to the home screen and is usable by touch. Apps open, Settings works, 
 | Touch | Synaptics S3908, TouchComm v1, I2C 0x4B on gpio44 SDA / gpio45 SCL; reset gpio24, ATTN gpio25, AVDD gpio10, VCC ldob4 |
 | GPU | Adreno 740; ZAP `/vendor/firmware/a740_zap.mbn`, 12088 bytes, sha256 `d099257a…` |
 | Keys | PMK8550 PON (power), PM8550 GPIO (volume) |
+| Wi-Fi, Bluetooth | WCN7850: PCIe0 with WL_EN gpio80; UART14 (QUP2 SE6) with BT_EN gpio81 (Qualcomm's kalama wiring, unchanged) |
+| Battery | 2S pack, gauge behind the ADSP (no gauge on an apps I2C bus, unlike the Ace 3's bq28z610) |
+| Audio | WCD938x codec; two NXP TFA98xx amps at 0x34/0x35 on QUP SE6, reset gpio50; secondary MI2S on gpio121-124 |
+| Firmware partition | `modem_a`: FAT16 that claims 320 MiB inside a 300 MiB partition (`package/FatVolume.c` accepts it) |
 | iOS partition | `unixnu` = sda15, LBA 52943616..61332223 (32 GiB, 4 KiB blocks); `userdata` = sda14, 185.8 GiB |
 
 ## What you need
@@ -45,7 +78,7 @@ On the Mac: Xcode (27.x works; CI pins 26.6), Android platform tools, and:
 
 ```sh
 brew install --cask android-platform-tools
-brew install llvm lld dtc mtools cmake ninja unifdef python@3.12 gh blacktop/tap/ipsw
+brew install llvm lld dtc mtools cmake ninja unifdef python@3.12 gh libimobiledevice blacktop/tap/ipsw
 ```
 
 `tools/build-local.sh` installs the rest (Mesa and Rust tools) on its first run.
@@ -157,32 +190,57 @@ Never run the `fastboot flash userdata …` line that `unixnu build userdata` pr
 - **The first build** of a fresh tree fails one XNU link on purpose (the bootstrap pass without the board drivers) and continues.
 - **CI** (`.github/workflows/package.yml`) builds the same kernel and payload on a macOS runner; download its `salami-ios27` and
   `installation-seed` artifacts.
+  CI has not caught up with 2026-12-04's changes: it does not fetch the Wi-Fi firmware blobs, set `ASTON_WIFI` or
+  `UNIXNU_APPSYNC_LEARN`, or run `tools/salami-menu.py`. Build locally until it does.
 
 ## Diagnostics
 
-The kernel keeps a log in the last 8192 blocks of `unixnu`. From recovery:
+**Kernel log**, kept in the last 8192 blocks of `unixnu`. From recovery:
 
 ```sh
 tools/rec.sh && adb exec-out "dd if=/dev/block/sda15 bs=4096 skip=8380416 count=8192 2>/dev/null" > out/salami/logs/log.bin
 python3 scripts/read-sheng-log.py --decode out/salami/logs/log.bin --out out/salami/logs
 ```
 
-`log-sys=1 log-power=1 log-input=1` in `board.toml` add the system, power and touch rows (`TCH S3908`, `[touch]`, `[hid]`).
-Failures in storage bring-up name their window, stage and verifier status in the panic text itself.
+Rows by group: `log-sys` (USB, Bluetooth, storage), `log-power` (`[battery]`, `[charger]`, CPU and GPU governors), `log-wifi`,
+`log-audio` (`[adsp]`), `log-input` (touch), `log-display`, `log-gpu`. `L` is the brightness service, `[aston] panel` the DSI path.
+
+**iOS system log** over USB (pair once with `idevicepair pair` and tap Trust; needs `sheng-aks-sls=3`, which is built in):
+
+```sh
+brew install libimobiledevice
+idevicesyslog >> out/salami/logs/syslog.txt      # start it before the phone boots; it connects when it can
+idevicecrashreport -e out/salami/logs/crashes
+```
+
+**CPU and latency capture**: put `sheng-diag=1 sheng-diag-export=300` on the boot line, keep the phone up at least 7 minutes after
+the lock screen, then also pull the export region and unpack it with `read-sheng-log.py`'s `unpack_export`:
+
+```sh
+adb exec-out "dd if=/dev/block/sda15 bs=4096 skip=8314880 count=65536 2>/dev/null" > out/salami/logs/export.bin
+```
+
+It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread samples and the GPU and swap rings.
 
 ## Known issues and next steps
 
-| # | Goal | Work |
+| # | Goal | Where it stands |
 | --- | --- | --- |
-| 1 | Display geometry | The 2868 class (440x956 points) does not fit 360x804. `board.toml` tries subtype 2436 (375x812, notch); better, but the status bar clock is still missing and widgets look small. The real fix is the panel's native 1440x3216 (480x1072 points) through its own display path. |
-| 2 | Brightness | DCS for the AMB670YF07 |
-| 3 | Wi-Fi | WCN7850 wiring and board data; restore `wifi_tool` in `board.toml` |
-| 4 | Battery, audio | This board's fuel gauge and ADSP |
-| 5 | Real-time clock | PMIC RTC |
-| 6 | Boot without a PC | Flash `ios.img` to a boot slot instead of `fastboot boot` |
+| 1 | Wi-Fi auto-join | wifid's own background scans return no fresh results, so it only has its saved scan cache from the previous boot, drops every entry as too old and never rejoins. Joining from Settings works. The scan-done race is fixed (`package/WifiNet.cpp`); next: how wifid's background scan reads its results differently from Settings' |
+| 2 | Audio | VirtualAudio stays in `AllowOnlyNull` ("PlugIn is not initialized yet"), so neither the audio service nor Bluetooth headphones get a route. The OnePlus 13T port hit the same and fixed it with VirtualAudio's haptics settings for its model. With the audio overlay on, BTAudioHALPlugin also restarted its XPC listeners ~500 times a second until audiomxd was killed, which hid the keyboard; so it is off (`board.toml` `audio_tool`, `sheng-audio=17`). The service itself has a salami mode (AudioProbe bit 16: no CS35L43 amps). Speakers then need a TFA98xx driver (the Xiaomi pong port drives TFA9873s) |
+| 3 | Keyboard before Wi-Fi | Every on-screen keyboard re-lays itself out every ~6 ms while dictation's network check answers no (syslog: `_AFDictationLanguageForKeyboardLanguageAndConfiguration` thousands of times a minute). Fixed by #1 in practice; otherwise turn dictation off underneath |
+| 4 | Corner radius | The profile's 62 points (16 Pro Max) leave the wallpaper showing in the corners during app launch zooms; `board.toml` sets 36 as a first estimate, to tune by eye |
+| 5 | More RAM | 6 GiB now. Next: find where 8 GiB breaks (7, 7.5 ...), then port the macOS path that adopts free memory outside the window (12 GiB or more) |
+| 6 | Smoothness | About 17 frames a second under a finger in the diag capture, though that window was mostly the keyboard loop. Touch still costs most of a core (bit-banged I2C); the GENI I2C core needs multi-byte FIFO reads to take over |
+| 7 | Real-time clock | Each boot starts at a fixed date until the network sets it. Read the PMK8550 RTC over SPMI |
+| 8 | Haptics / vibration | The motor is driven by the PMIC's haptics block (`pm8550b_haptics`; Linux `qcom,hv-haptics`). No reference board has this yet |
+| 9 | Shutdown panic | Since Wi-Fi/Bluetooth: `initproc exited -- exit reason namespace 2 subcode 0xa` (launchd SIGBUS). Suspect: the merged launchd job cache (`wifi_launchd_cache`) lives in the addon, which is gone by then |
+| 10 | AppSync pins | Learn mode accepts whatever the OS image holds; pin the printed iPhone17,2 hashes |
+| 11 | Files app | Crashes with SIGSEGV on open |
+| 12 | Boot without a PC | Flash `ios.img` to a boot slot instead of `fastboot boot` |
 
 ## Credits
 
-UniXNU and UniXNU-sheng (UniXNU contributors), UniXNU-aston (MoyuZJ912), Mu-Silicium `salamiPkg` (Degdag, Robotix). The S3908
+UniXNU and UniXNU-sheng (UniXNU contributors), UniXNU-aston (MoyuZJ912), the UniXNU device records (fuxi, OnePlus 13T, pong) for the ADSP, VirtualAudio and TFA leads, Mu-Silicium `salamiPkg` (Degdag, Robotix). The S3908
 command order and report layout follow hangkiki/hackios-xnu-kernel `martini_synaptics.c` (OnePlus 9RT, APSL 2.0); the touch wiring
 is from degdag/tcmkbd (hardware facts only, no GPL code copied). BSD-2-Clause-Patent, as the upstream repositories.

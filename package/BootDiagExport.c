@@ -290,7 +290,8 @@ static uint32_t touch_kept,touch_keep;
 static uint32_t vsync_kept,vsync_keep,cpufreq_kept,cpufreq_keep;
 
 static void latency_tick(void) {
-  if (!&native_legacy_swapstat || native_legacy_swapstat[9] < 50) return;   // the home screen draws
+  // The home screen draws: 50 direct flips (stat 9) or, on salami, 50 copies to the scanout (stat 7; no direct flip there).
+  if (!&native_legacy_swapstat || native_legacy_swapstat[9] + native_legacy_swapstat[7] < 50) return;
   boot_latency_start();
   if (&boot_client_sampler_start) boot_client_sampler_start();
   // Everything below allocates only now, once the home screen draws: nothing of this trace runs during startup.
