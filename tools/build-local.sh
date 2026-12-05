@@ -132,7 +132,9 @@ export UNIXNU_ROOT="$CI"
 OLD="$CI/out/salami/ios-27.0.1-24A446/salami_ios27/runtime"
 
 say "platform seed and installation seed"
-[ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] || die "export UNIXNU_UNIQUE_CHIP_ID=<your platform seed> first"
+[ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] || [ ! -f "$SEED/chip-id" ] || UNIXNU_UNIQUE_CHIP_ID=$(tr -d ' \n' < "$SEED/chip-id")
+[ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] || die "put your platform seed in $SEED/chip-id (or export UNIXNU_UNIQUE_CHIP_ID)"
+export UNIXNU_UNIQUE_CHIP_ID
 mkdir -p "$WORK/runtime"
 if [ ! -f "$WORK/runtime/data.dbr" ] && [ -f "$OLD/data.dbr" ]; then
   cp "$OLD/data.dbr" "$WORK/runtime/"                      # the seed of the earlier builds under ~/Documents

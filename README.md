@@ -153,8 +153,12 @@ python3 scripts/make-vroot-tables.py --unixnu ../UniXNU --policies scripts/polic
 
 (Run `./unixnu build userdata --dry-run` in UniXNU first if the decrypted `.dmg` files are not there yet.)
 
-Pick a platform seed once (`openssl rand -hex 8`) and keep it: every build of this installation uses the same one. It goes in
-`UNIXNU_UNIQUE_CHIP_ID` (and the GitHub secret of the same name if you use CI).
+Pick a platform seed once and keep it: every build of this installation uses the same one. It stays out of git, in
+`~/salami-backup/seed/chip-id` (`UNIXNU_UNIQUE_CHIP_ID` overrides it; CI reads the GitHub secret of that name):
+
+```sh
+mkdir -p ~/salami-backup/seed && (umask 077 && openssl rand -hex 8 > ~/salami-backup/seed/chip-id)
+```
 
 ### 5. Build, write, boot
 
@@ -164,18 +168,19 @@ tools/deploy.sh
 
 It builds the kernel and payload (`tools/build-local.sh`), packs the root image (OS, SystemOS, both `.vroot` tables and the
 payload), waits for the phone in recovery with ADB on, writes the changed parts of `unixnu`, verifies them by hash and
-`fastboot boot`s `ios.img`. It stops at the first failure.
+`fastboot boot`s `ios.img`. It stops at the first failure. The changed parts are the manifest and everything from the first data
+object on, at the offset `userdata-root.json` gives; the OS and SystemOS windows are only written by `--full`, and a normal run
+stops if they differ from the last full write (`~/salami-backup/seed/written-windows.txt`).
 
 The first build creates the installation seed. On the **first boot**, pick *Install and boot* > *Erase Data, skip Hello, boot*:
 the Data store is blank on a new install and RamBlock refuses a 14 GiB Data volume until it exists. Later boots use the normal
 iOS entry.
 
-`tools/deploy.sh --no-build` writes and boots the current payload again. The first full root image (16.56 GB) has to be written
-whole once:
+`tools/deploy.sh --no-build` writes and boots the current payload again. The first root image (16.56 GB), and any whose OS or
+SystemOS window changed, has to be written whole once:
 
 ```sh
-tools/rec.sh && cat ../UniXNU/out/salami/ios-27.0.1-24A446/salami_ios27/userdata/userdata-root.img | \
-  adb exec-in 'test "$(readlink -f /dev/block/by-name/unixnu)" = /dev/block/sda15 && dd of=/dev/block/sda15 bs=1048576 && sync'
+tools/deploy.sh --full
 ```
 
 Never run the `fastboot flash userdata …` line that `unixnu build userdata` prints: on this phone `userdata` is Android.
@@ -237,7 +242,7 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 | 9 | Shutdown panic | Since Wi-Fi/Bluetooth: `initproc exited -- exit reason namespace 2 subcode 0xa` (launchd SIGBUS). Suspect: the merged launchd job cache (`wifi_launchd_cache`) lives in the addon, which is gone by then |
 | 10 | AppSync pins | Learn mode accepts whatever the OS image holds; pin the printed iPhone17,2 hashes |
 | 11 | Files app | Crashes with SIGSEGV on open |
-| 12 | Boot without a PC | Flash `ios.img` to a boot slot instead of `fastboot boot` |
+| 12 | Boot without a PC / dual boot | Shelved plan: the 11 has dedicated `recovery_a`/`recovery_b` partitions, so `ios.img` flashed there makes "reboot to recovery" start iOS while a normal boot stays Android. Costs: back up both recoveries first, `fastboot boot` the crDroid recovery image for deploys, re-flash after ROM updates (they rewrite recovery and switch slots) |
 
 ## Credits
 

@@ -28,7 +28,7 @@ tools/rec.sh
 tools/deploy.sh
 ```
 build -> boot menu variants -> pack root image -> write `unixnu` (sda15) from recovery -> verify -> `fastboot boot ../ios.img`.
-`--no-build` repacks and writes the current payload. `ASTON_WIFI=0` builds without the Wi-Fi stack.
+`--no-build` repacks and writes the current payload. `--full` also writes the OS/SystemOS windows (needed when they change). `ASTON_WIFI=0` builds without the Wi-Fi stack.
 
 Logs: kernel log from recovery (README Diagnostics), iOS syslog with `idevicesyslog >> out/salami/logs/syslog.txt` started before
 boot (paired with `idevicepair pair`), crash reports with `idevicecrashreport -e out/salami/logs/crashes`.
