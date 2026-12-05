@@ -394,9 +394,35 @@ errno_t if_output(ifnet_t, mbuf_t m) {
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 
 // ---- Apple80211 ----
+// sheng-wifi-scan=1 (built in): 6 GHz and DFS channels are labeled and listed, and scans cover the channels the daemon asks for.
+// =0: the old behavior (everything above 4900 MHz called 5 GHz, a 20-channel list, every scan over all channels).
+uint32_t gScanFix;
+// Channel flags: 20 MHz 0x2, 2.4 GHz 0x8, 5 GHz 0x10, active scan 0x80, DFS 0x100, 6 GHz 0x2000 (the last one observed, not from a header).
+enum : uint32_t { kCh20 = 0x2, kCh2G = 0x8, kCh5G = 0x10, kChActive = 0x80, kChDfs = 0x100, kCh6G = 0x2000 };
 void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  if (gScanFix && mhz >= 5925) { c.channel = mhz == 5935 ? 2 : (mhz - 5950) / 5; c.flags = kCh20 | kCh6G; }
+  else if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = kCh20 | kCh5G; if (gScanFix && mhz >= 5260 && mhz <= 5720) c.flags |= kChDfs; }
+  else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = kCh20 | kCh2G; }
+}
+uint32_t channel_mhz(const channel &c) {
+  if (c.flags & kCh6G) return c.channel == 2 ? 5935 : 5950 + 5 * c.channel;
+  if (c.flags & kCh5G) return 5000 + 5 * c.channel;
+  if (c.flags & kCh2G) return c.channel == 14 ? 2484 : 2407 + 5 * c.channel;
+  return 0;
+}
+// The daemon's scan request (24A446, 5528 bytes): version, bss type, bssid, ssid length at 16, ssid at 20, then scan type 52, phy mode 56,
+// dwell 60, rest 64, the channel count at 68 and the channels from 72 ({version, channel, flags}, 12 bytes each). Only the start is read; a
+// count that does not fit, or a channel that does not decode, means a scan over all channels.
+struct scan_request_head { uint8_t head[68]; uint32_t count; channel list[NW_SCAN_MAX_CHANNELS]; };
+unsigned scan_channels(const scan_request_head &rq, uint32_t mhz[NW_SCAN_MAX_CHANNELS]) {
+  static unsigned shown;
+  if (shown < 4) { ++shown; const uint32_t *w = reinterpret_cast<const uint32_t *>(rq.head);
+    log(6, "wifi-net: scan request words 13-17 %x %x %x %x %x, count %u, first %u/%u/%x", w[13], w[14], w[15], w[16], rq.count,
+        rq.count, rq.list[0].version, rq.list[0].channel, rq.list[0].flags); }
+  if (!rq.count || rq.count > NW_SCAN_MAX_CHANNELS) return 0;
+  for (unsigned i = 0; i < rq.count; i++) if (rq.list[i].version != 1 || !(mhz[i] = channel_mhz(rq.list[i]))) return 0;
+  return rq.count;
 }
 void fill_result(scan_result &r, const nw_bss_info &b) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
@@ -479,7 +505,8 @@ int apple80211(bool set, apple80211req &rq) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
       }
-      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
+      scan_request_head scanRq; if (copy_in(rq, &scanRq, sizeof scanRq)) return EFAULT;
+      const uint8_t *buf = scanRq.head; uint32_t mhz[NW_SCAN_MAX_CHANNELS]; const unsigned channels = gScanFix ? scan_channels(scanRq, mhz) : 0;
       uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;
       // joining or joined: a scan takes the radio off channel for seconds and the access point's beacons and handshake frames are missed, so
       // the daemon gets the last results instead
@@ -493,7 +520,8 @@ int apple80211(bool set, apple80211req &rq) {
         static unsigned joined; if (++joined <= 8 || joined % 64 == 0) log(6, "wifi-net: scan %u requested while scanning: queued", joined);
         return 0; }
       gScanning = 1; gScanCursor = 0; gResultsShown = 0;
-      int result = nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
+      int result = nw_wifi_scan_channels(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0, channels ? mhz : nullptr, channels);
+      { static unsigned said; if (++said <= 16 || said % 64 == 0) log(6, "wifi-net: scan %u over %u channels%s", said, channels, channels ? "" : " (all)"); }
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
       sheng_wifi_wake(); return 0; }
     case kAssociate: {
@@ -562,7 +590,16 @@ int apple80211(bool set, apple80211req &rq) {
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
     static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
+    if (!gScanFix) for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= kChActive; n++; }
+    else {
+      // 2.4 GHz 1-11, 5 GHz 36-165 (52-144 DFS, passive), 6 GHz 1-233 (passive), 20 MHz each
+      auto add = [&](uint32_t f) { channel &c = *reinterpret_cast<channel *>(&out.chans.list[n++]); fill_channel(c, f); if (!(c.flags & (kChDfs | kCh6G))) c.flags |= kChActive; };
+      for (uint32_t f = 2412; f <= 2462; f += 5) add(f);
+      for (uint32_t f = 5180; f <= 5320; f += 20) add(f);
+      for (uint32_t f = 5500; f <= 5720; f += 20) add(f);
+      for (uint32_t f = 5745; f <= 5825; f += 20) add(f);
+      for (uint32_t f = 5955; f <= 7115; f += 20) add(f);
+    }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
     nw_bss_info b; const int count = nw_wifi_bss_count();
@@ -839,6 +876,9 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+  gScanFix = 1; PE_parse_boot_argn("sheng-wifi-scan", &gScanFix, sizeof gScanFix);
+  nw_wifi_scan_config(gScanFix ? NW_SCAN_DEADLINE_FRESH : 0);
+  log(6, "wifi-net: scan fixes %s (sheng-wifi-scan)", gScanFix ? "on" : "off");
   nw_wifi_set_events(&gEvents);
   publish_registry("en0");
   // Unattended test credentials are used only with an explicit opt-in.

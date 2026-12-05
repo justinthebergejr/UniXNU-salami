@@ -40,7 +40,8 @@ say "boot menu switches"
 python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 \
   --variant 'v-noappsync|iOS - no AppSync (brightness)|appsync=0 !log-audio' \
   --variant 'v-nobacklight|iOS - no brightness driver|sheng-backlight=0 !log-audio' \
-  --variant 'v-safe|iOS - safe (no AppSync, brightness, Wi-Fi log)|appsync=0 sheng-backlight=0 sheng-touch-us=3 !log-audio !log-wifi' \
+  --variant 'v-oldscan|iOS - old Wi-Fi scan|sheng-wifi-scan=0 !log-audio' \
+  --variant 'v-safe|iOS - safe (no AppSync, brightness, Wi-Fi log)|appsync=0 sheng-backlight=0 sheng-touch-us=3 sheng-wifi-scan=0 !log-audio !log-wifi' \
   | tail -1
 
 say "root image with the payload"

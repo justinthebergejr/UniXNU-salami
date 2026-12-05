@@ -1,0 +1,143 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index e342a61..272f9df 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -66,6 +66,12 @@ struct nw_wifi_events {
+ };
+ void nw_wifi_set_events(const struct nw_wifi_events *ev);
+ int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
++#define NW_SCAN_MAX_CHANNELS 64
++/* As nw_wifi_scan, limited to these center frequencies in MHz (count 0: all channels; above NW_SCAN_MAX_CHANNELS: -EINVAL). */
++int nw_wifi_scan_channels(const uint8_t *ssid, size_t len, const uint32_t *freqs_mhz, unsigned count);
++/* NW_SCAN_DEADLINE_FRESH: a scan that passes its deadline reports what cfg80211 has heard so far, not the previous scan's list. */
++#define NW_SCAN_DEADLINE_FRESH 1u
++void nw_wifi_scan_config(unsigned flags);
+ int nw_wifi_bss_count(void);
+ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
+ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
+diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
+index f60bd25..d84dbbb 100644
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -81,7 +81,7 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
+   }
+   for (unsigned i = 0; i < channels && freq_bytes; i++) {
+     struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, get_unaligned_le32(freqs + i * 4));
+-    if (!channel) { kfree(request); return -EINVAL; }
++    if (!channel) continue;   /* a channel the daemon asked for that this regulatory domain lacks: scan the others */
+     if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+       request->req.channels[request->req.n_channels++] = channel;
+   }
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+index b086bc0..0d3d44b 100644
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -12,11 +12,13 @@ static spinlock_t boundary_lock;
+ static struct nw_wifi_status status;
+ static struct nw_bss_info *bsses;
+ static unsigned bss_count, rx_drops;
+-struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled; };
++struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
++  u16 scan_freqs[NW_SCAN_MAX_CHANNELS]; u8 scan_freq_count; };
+ static struct ui_request ui;
+ static struct { bool pending, enabled; unsigned revision; } radio;
+ static u64 scan_deadline;
+ static bool scan_waiting;
++static unsigned scan_flags;   /* NW_SCAN_* from nw_wifi_scan_config */
+ static u64 join_deadline;
+ static bool join_waiting;
+ struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
+@@ -190,14 +192,19 @@ int nw_mainline_init(void) {
+   const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event }; nw_cfg80211_observe(&callbacks);
+   return 0;
+ }
+-int nw_wifi_scan(const u8 *ssid, size_t length) {
+-  if (length > 32 || (length && !ssid)) return -EINVAL;
++void nw_wifi_scan_config(unsigned flags) { lx_shared_spin_lock(&boundary_lock); scan_flags = flags; lx_shared_spin_unlock(&boundary_lock); }
++int nw_wifi_scan(const u8 *ssid, size_t length) { return nw_wifi_scan_channels(ssid, length, NULL, 0); }
++int nw_wifi_scan_channels(const u8 *ssid, size_t length, const uint32_t *freqs, unsigned count) {
++  if (length > 32 || (length && !ssid) || count > NW_SCAN_MAX_CHANNELS || (count && !freqs)) return -EINVAL;
++  for (unsigned i = 0; i < count; i++) if (freqs[i] < 2400 || freqs[i] > 7200) return -EINVAL;
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+   if (scan_waiting) { lx_shared_spin_unlock(&boundary_lock); return 0; } /* Coalesce duplicate UI scan requests. */
+   if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {
+     memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
+     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
++    for (unsigned i = 0; i < count; i++) ui.scan_freqs[i] = (u16)freqs[i];
++    ui.scan_freq_count = (u8)count;
+     scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
+   } else scan_ack_pending = true;
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+@@ -339,19 +346,22 @@ void nw_mainline_run(void) {
+       lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
+     }
+   }
+-  struct ui_request pending;
++  struct ui_request pending; bool fresh_at_deadline = false;
+   lx_shared_spin_lock(&boundary_lock);
+   if (scan_waiting && lx_now_ms() >= scan_deadline) {
+-    scan_waiting = false; scan_ack_pending = true;
++    scan_waiting = false; scan_ack_pending = true; fresh_at_deadline = scan_flags & NW_SCAN_DEADLINE_FRESH;
+     if (ui.operation == NW_CONTROL_SCAN_REQUEST) memzero_explicit(&ui, sizeof(ui));
+     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
+   }
+   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
+   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
++  /* A long scan (DFS and 6 GHz channels are passive) can outlast the deadline. cfg80211 has added every beacon heard so far, so the
++   * waiting request gets those instead of the previous scan's list; the scan's own completion refreshes the list again later. */
++  if (scan_ack && fresh_at_deadline) { struct net_device *dev = nw_cfg80211_primary(); if (dev) scan_snapshot(dev); }
+   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+   if (pending.operation) {
+-    u8 bytes[256]; struct nw_control_builder b;
++    u8 bytes[512]; struct nw_control_builder b;
+     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
+       result = nw_cfg80211_begin_attempt();
+@@ -365,8 +375,13 @@ void nw_mainline_run(void) {
+     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+       result = nw_cfg80211_begin_attempt();
+       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+-    } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && pending.ssid_length) {
+-      result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
++    } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) {
++      if (pending.ssid_length) result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
++      if (!result && pending.scan_freq_count) {
++        u8 freqs[NW_SCAN_MAX_CHANNELS * 4];
++        for (unsigned i = 0; i < pending.scan_freq_count; i++) put_unaligned_le32(pending.scan_freqs[i], freqs + i * 4);
++        result = nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, freqs, pending.scan_freq_count * 4);
++      }
+     }
+     if (!result) result = nw_cfg80211_event_send(&b);
+     if (!result) {
+diff --git a/userspace/nw_supplicant_frontend.c b/userspace/nw_supplicant_frontend.c
+index 4c8058a..e38a04d 100644
+--- a/userspace/nw_supplicant_frontend.c
++++ b/userspace/nw_supplicant_frontend.c
+@@ -102,11 +102,20 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+   case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;
+   case NW_CONTROL_DISCONNECT_REQUEST: result = fixed_command(supplicant, "DISCONNECT"); break;
+   case NW_CONTROL_SCAN_REQUEST: {
+-    size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+-    if (ssid && length && length <= 32) {
+-      char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
+-      os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
+-    } else result = fixed_command(supplicant, "SCAN");
++    size_t length, freq_bytes = 0;
++    const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
++    const u8 *freqs = nw_control_get(event, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &freq_bytes);
++    if (!freqs || freq_bytes % 4 || freq_bytes / 4 > 64) freq_bytes = 0;
++    /* wpa_supplicant's SCAN takes "freq=<MHz>,<MHz>..." (the daemon's channel list) and "ssid <hex>" */
++    char text[512]; int used = os_snprintf(text, sizeof(text), "SCAN");
++    for (size_t i = 0; i < freq_bytes / 4 && used > 0 && used < (int)sizeof(text) - 16; i++)
++      used += os_snprintf(text + used, sizeof(text) - used, "%s%u", i ? "," : " freq=", WPA_GET_LE32(freqs + i * 4));
++    if (ssid && length && length <= 32 && used > 0 && used < (int)sizeof(text) - 72) {
++      char hex[65]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
++      used += os_snprintf(text + used, sizeof(text) - used, " ssid %s", hex);
++    }
++    result = used > 0 && used < (int)sizeof(text) ? command(supplicant, text, 0) : -1;
++    forced_memzero(text, sizeof(text));
+     break;
+   }
+   case NW_CONTROL_POWER_REQUEST: {

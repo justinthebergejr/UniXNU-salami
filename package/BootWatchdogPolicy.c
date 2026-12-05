@@ -52,7 +52,7 @@ static const char lite_jobs[]=
 // reference board's value, so a fling's momentum is drawn fast too): salami drew about 17 frames a second under a finger (diag 2026-12-04).
 // sheng-backlight=2: panel brightness by DCS 0x51 through DSI0 (AstonPanel.cpp, salami's AMB670YF07 levels).
 // appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
-char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

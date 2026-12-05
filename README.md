@@ -231,7 +231,7 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 
 | # | Goal | Where it stands |
 | --- | --- | --- |
-| 1 | Wi-Fi auto-join | wifid's own background scans return no fresh results, so it only has its saved scan cache from the previous boot, drops every entry as too old and never rejoins. Joining from Settings works. The scan-done race is fixed (`package/WifiNet.cpp`); next: how wifid's background scan reads its results differently from Settings' |
+| 1 | Wi-Fi auto-join | Background scans used to cover every channel, including passive DFS and 6 GHz, ran past the module's 12 s deadline and handed wifid the previous list, so it never saw live results. `sheng-wifi-scan=1` (built in; boot menu *old Wi-Fi scan* turns it off) labels 6 GHz (flag 0x2000) and DFS channels, lists them, scans only the channels wifid asks for (up to 64; its full scans ask for 84 and still cover everything) and hands out what was heard so far at the deadline (`drivers/patches/Ath12kWifi/0001`). Scans now return fresh results; auto-join itself is not verified yet |
 | 2 | Audio | VirtualAudio stays in `AllowOnlyNull` ("PlugIn is not initialized yet"), so neither the audio service nor Bluetooth headphones get a route. The OnePlus 13T port hit the same and fixed it with VirtualAudio's haptics settings for its model. With the audio overlay on, BTAudioHALPlugin also restarted its XPC listeners ~500 times a second until audiomxd was killed, which hid the keyboard; so it is off (`board.toml` `audio_tool`, `sheng-audio=17`). The service itself has a salami mode (AudioProbe bit 16: no CS35L43 amps). Speakers then need a TFA98xx driver (the Xiaomi pong port drives TFA9873s) |
 | 3 | Keyboard before Wi-Fi | Every on-screen keyboard re-lays itself out every ~6 ms while dictation's network check answers no (syslog: `_AFDictationLanguageForKeyboardLanguageAndConfiguration` thousands of times a minute). Fixed by #1 in practice; otherwise turn dictation off underneath |
 | 4 | Corner radius | The profile's 62 points (16 Pro Max) leave the wallpaper showing in the corners during app launch zooms; `board.toml` sets 36 as a first estimate, to tune by eye |
@@ -243,6 +243,7 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 | 10 | AppSync pins | Learn mode accepts whatever the OS image holds; pin the printed iPhone17,2 hashes |
 | 11 | Files app | Crashes with SIGSEGV on open |
 | 12 | Boot without a PC / dual boot | Shelved plan: the 11 has dedicated `recovery_a`/`recovery_b` partitions, so `ios.img` flashed there makes "reboot to recovery" start iOS while a normal boot stays Android. Costs: back up both recoveries first, `fastboot boot` the crDroid recovery image for deploys, re-flash after ROM updates (they rewrite recovery and switch slots) |
+| 13 | Enterprise Wi-Fi | eduroam and other 802.1X (username and password) networks are listed but cannot join: the station takes open and WPA2-Personal only, and iOS gives up before it asks the driver |
 
 ## Credits
 
