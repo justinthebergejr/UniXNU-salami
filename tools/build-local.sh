@@ -150,6 +150,10 @@ if [ ! -f "$WORK/runtime/data.dbr" ]; then
 fi
 shasum -a 256 "$WORK/runtime/data.dbr"
 
+say "speaker amplifier settings"
+# package/SalamiTfaConfig.h from the vendor TFA container (README "Speakers"); without it the amplifiers are only identified.
+python3 "$DEV/scripts/prepare-salami-tfa.py"
+
 say "kernel and payload"
 cd "$CI"
 export UNIXNU_DEVICE="$DEV" UNIXNU_UEFI="$MU" UNIXNU_SEED_FIRST_BOOT_MIGRATION=1

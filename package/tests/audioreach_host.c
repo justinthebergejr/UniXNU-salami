@@ -35,6 +35,7 @@ int main(void)
     uint8_t b[GPR_MAX_PACKET];
     uint32_t iid[8], id[8], off[8];
     const ArFormat stereo = {48000, 16, 2}, mono = {48000, 16, 1};
+    const ArI2s sec_sd1 = {AR_I2S_SECONDARY, AR_I2S_SD1};
     GprPacket p;
 
     /* Speaker device graph: subgraph, container, one I2S sink module, its ports, no connections. */
@@ -71,7 +72,7 @@ int main(void)
           le32(b + off[4] + 4 + 44) == 2);
 
     /* I2S configuration: LPAIF secondary, SD1, internal word select, 48 kHz 16-bit stereo, frame size factor 1. */
-    n = ar_config_speaker_device(b, sizeof b, 1, 9, &stereo);
+    n = ar_config_speaker_device(b, sizeof b, 1, 9, &stereo, &sec_sd1);
     CHECK(n && blocks(b, n, iid, id, off, 8) == 3);
     CHECK(iid[0] == AR_IID_SPEAKER_I2S && id[0] == 0x08001019 && le32(b + off[0] - 8) == 16);
     CHECK(le32(b + off[0]) == 0 && le32(b + off[0] + 4) == 1 && le16(b + off[0] + 8) == 2 && le16(b + off[0] + 10) == 1);
@@ -79,7 +80,7 @@ int main(void)
     CHECK(id[2] == 0x08001018 && le32(b + off[2]) == 1 && le32(b + off[2] - 8) == 8);
 
     /* Decoder and converter output formats. */
-    n = ar_config_playback_stream(b, sizeof b, 1, 10, &stereo);
+    n = ar_config_playback_stream(b, sizeof b, 1, 10, &stereo, &stereo);
     CHECK(n && blocks(b, n, iid, id, off, 8) == 2);
     CHECK(iid[0] == AR_IID_PLAY_DEC && iid[1] == AR_IID_PLAY_CNV && id[0] == 0x08001008 && le32(b + off[0] - 8) == 32);
     CHECK(le32(b + off[0]) == 1 && le32(b + off[0] + 4) == 0x09001000 && le32(b + off[0] + 8) == 20);

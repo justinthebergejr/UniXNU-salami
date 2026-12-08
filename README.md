@@ -30,7 +30,7 @@ battery shows its level, the Mac pairs over USB, and Data persists across boots.
 | Bluetooth | Works | WCN7850 on UART14: AirPods pair (AAC-ELD stream set up), mouse works (through AssistiveTouch, as on any iPhone) |
 | Brightness | Works | DCS 0x51 to the AMB670YF07 over DSI0 (`sheng-backlight=2`) + AppSync's backboardd tweak (below) |
 | Keyboard | Partial | Types normally once Wi-Fi is up; before that it re-lays itself out every few ms (dictation's network check) |
-| Audio | No | VirtualAudio never finishes starting (`AllowOnlyNull`), so no route, not even AirPods; the audio overlay is off (below) |
+| Audio | Testing | Kernel speaker path: the TFA9873 amps and a test tone at boot (`sheng-audio=19`). iOS has no route yet: VirtualAudio never finishes starting (`AllowOnlyNull`) and the audio overlay is off (below) |
 | Shutdown | Partial | Panics at the very end (`initproc exited ... subcode 0xa`); hold power |
 | Real-time clock, haptics, camera, cellular | No | |
 
@@ -68,7 +68,7 @@ battery shows its level, the Mac pairs over USB, and Data persists across boots.
 | Keys | PMK8550 PON (power), PM8550 GPIO (volume) |
 | Wi-Fi, Bluetooth | WCN7850: PCIe0 with WL_EN gpio80; UART14 (QUP2 SE6) with BT_EN gpio81 (Qualcomm's kalama wiring, unchanged) |
 | Battery | 2S pack, gauge behind the ADSP (no gauge on an apps I2C bus, unlike the Ace 3's bq28z610) |
-| Audio | WCD938x codec; two NXP TFA98xx amps at 0x34/0x35 on QUP SE6, reset gpio50; secondary MI2S on gpio121-124 |
+| Audio | WCD938x codec; two NXP TFA9873 amps at 0x34 (reset gpio50) and 0x35 (reset gpio173) on QUP1 SE6 (0xa98000, gpio48/49), ldob15 1.8 V; secondary MI2S on gpio121-124, SD1 to the amps |
 | Firmware partition | `modem_a`: FAT16 that claims 320 MiB inside a 300 MiB partition (`package/FatVolume.c` accepts it) |
 | iOS partition | `unixnu` = sda15, LBA 52943616..61332223 (32 GiB, 4 KiB blocks); `userdata` = sda14, 185.8 GiB |
 
@@ -192,6 +192,9 @@ Never run the `fastboot flash userdata …` line that `unixnu build userdata` pr
 - **Build output outside `~/Documents`.** With iCloud "Desktop & Documents", files there get extended attributes while they are
   written and `codesign` refuses the Metal plugin ("resource fork, Finder information, or similar detritus"). The build writes to
   `~/salami-build/out` (`SALAMI_OUT` to change it) and links the IPSW extraction and the source feeds.
+- **Speakers.** `package/SalamiTfa9873.c` configures the amps from the phone's own `tfa98xx.cnt` (vendor `etc/firmware`, inside
+  `super`). `tools/build-local.sh` turns it into `package/SalamiTfaConfig.h` (`scripts/prepare-salami-tfa.py`; both stay out of git) from
+  `~/salami-backup/audio/tfa98xx.cnt`. Without it the amps are only identified, and the speakers stay silent.
 - **The first build** of a fresh tree fails one XNU link on purpose (the bootstrap pass without the board drivers) and continues.
 - **CI** (`.github/workflows/package.yml`) builds the same kernel and payload on a macOS runner; download its `salami-ios27` and
   `installation-seed` artifacts.
@@ -232,7 +235,7 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 | # | Goal | Where it stands |
 | --- | --- | --- |
 | 1 | Wi-Fi auto-join | Background scans used to cover every channel, including passive DFS and 6 GHz, ran past the module's 12 s deadline and handed wifid the previous list, so it never saw live results. `sheng-wifi-scan=1` (built in; boot menu *old Wi-Fi scan* turns it off) labels 6 GHz (flag 0x2000) and DFS channels, lists them, scans only the channels wifid asks for (up to 64; its full scans ask for 84 and still cover everything) and hands out what was heard so far at the deadline (`drivers/patches/Ath12kWifi/0001`). Scans now return fresh results; auto-join itself is not verified yet |
-| 2 | Audio | VirtualAudio stays in `AllowOnlyNull` ("PlugIn is not initialized yet"), so neither the audio service nor Bluetooth headphones get a route. The OnePlus 13T port hit the same and fixed it with VirtualAudio's haptics settings for its model. With the audio overlay on, BTAudioHALPlugin also restarted its XPC listeners ~500 times a second until audiomxd was killed, which hid the keyboard; so it is off (`board.toml` `audio_tool`, `sheng-audio=17`). The service itself has a salami mode (AudioProbe bit 16: no CS35L43 amps). Speakers then need a TFA98xx driver (the Xiaomi pong port drives TFA9873s) |
+| 2 | Audio | Speakers: the kernel drives the two TFA9873s (SalamiTfa9873.c, ported from UniXNU-asteroids, whose 3a has the same amps) and plays a 2.5 s tone at boot through the DSP (`sheng-audio=19`; menu "no speaker amps", "no audio"); `[audio]` and `[amps]` in the kernel log show each step. iOS's own sounds need the audio server plug-in, which is off: with the audio overlay on, BTAudioHALPlugin restarted its XPC listeners ~500 times a second until audiomxd was killed, which hid the keyboard (`board.toml` `audio_tool`), and VirtualAudio stays in `AllowOnlyNull` ("PlugIn is not initialized yet") |
 | 3 | Keyboard before Wi-Fi | Every on-screen keyboard re-lays itself out every ~6 ms while dictation's network check answers no (syslog: `_AFDictationLanguageForKeyboardLanguageAndConfiguration` thousands of times a minute). Fixed by #1 in practice; otherwise turn dictation off underneath |
 | 4 | Corner radius | The profile's 62 points (16 Pro Max) leave the wallpaper showing in the corners during app launch zooms; `board.toml` sets 36 as a first estimate, to tune by eye |
 | 5 | More RAM | 6 GiB now. Next: find where 8 GiB breaks (7, 7.5 ...), then port the macOS path that adopts free memory outside the window (12 GiB or more) |

@@ -40,8 +40,6 @@
 #define IN_PORT 2u
 #define LPAIF 0u
 #define LPAIF_RXTX 1u
-#define I2S_SECONDARY 1u
-#define I2S_SD1 2u
 #define WS_INTERNAL 1u
 #define CODEC_TX3 4u
 #define INTERLEAVED 1u
@@ -173,13 +171,13 @@ static void frame_size_factor(W *w, uint32_t iid)
 }
 static void channel_map(W *w, unsigned channels) {for (unsigned i = 0; i < channels; ++i) put8(w, i + 1);}   /* FL = 1, FR = 2 */
 
-uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArI2s *i2s)
 {
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, AR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
-    put32(&w, LPAIF); put32(&w, I2S_SECONDARY); put16(&w, I2S_SD1); put16(&w, WS_INTERNAL);
+    put32(&w, LPAIF); put32(&w, i2s->intf); put16(&w, i2s->lines); put16(&w, WS_INTERNAL);
     param_end(&w, at);
     hw_ep_mf(&w, AR_IID_SPEAKER_I2S, f);
     frame_size_factor(&w, AR_IID_SPEAKER_I2S);
@@ -215,13 +213,13 @@ static void pcm_output(W *w, uint32_t iid, const ArFormat *f, uint32_t interleav
     param_end(w, at);
 }
 
-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
+uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArFormat *device)
 {
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     pcm_output(&w, AR_IID_PLAY_DEC, f, INTERLEAVED);
-    pcm_output(&w, AR_IID_PLAY_CNV, f, DEINTERLEAVED_UNPACKED);
+    pcm_output(&w, AR_IID_PLAY_CNV, device, DEINTERLEAVED_UNPACKED);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

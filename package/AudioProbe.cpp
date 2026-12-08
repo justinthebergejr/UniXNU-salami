@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Speaker playback on the sheng board (boot argument sheng-audio, bits: 1 serve, 2 play a test tone first, 4 bring up the microphone
-// path, 8 press the power button once at 150 s for the lock sound, 16 no CS35L43 amplifiers (salami); needs sheng-adsp=2). One kernel thread brings the path up in order:
+// path, 8 press the power button once at 150 s for the lock sound, 16 salami: its two TFA9873 amplifiers instead of the CS35L43s (sheng-audio-tfa=0:
+// none, the DSP path and service only); needs sheng-adsp=2). One kernel thread brings the path up in order:
 //   1  pass-through stream mapping in the apps SMMU for the DSP's audio streams, and the DSP's period buffers
 //   2  pins: secondary MI2S to the LPASS function, the two amplifier I2C buses, the shared amplifier reset (low 2 ms, then high)
 //   3  QUP clocks and the two GENI I2C engines (QUP1 SE5, QUP2 SE0) at 400 kHz from the 19.2 MHz DFS level
 //   4  the six CS35L43 amplifiers: identity and configuration (ShengCs35l43.c)
+//      salami (bit 16): ldob15 at 1.8 V, the amplifier resets (gpio50, gpio173), QUP1 SE6 (0xa98000, gpio48/49) at 400 kHz, the two
+//      TFA9873s at 0x34/0x35 with the phone container's settings (SalamiTfa9873.c), the PRM's LPASS and MI2S bit clock votes, and
+//      the speaker device in 32-bit slots; the amplifiers power up once the bit clock runs and down before the graphs stop
 //   5  the audio DSP: "adsp_apps" packet router channel, framework readiness, speaker device and playback stream graphs
 //      (ShengAudioReach.c), buffer mapping
 //   6  the audio service (ShengAudioService.cpp) that iOS's audio server plug-in opens; with sheng-audio=2 a 750 Hz test tone plays first
@@ -29,6 +33,7 @@ extern "C" {
 #include "ShengGpr.h"
 #include "ShengAudioReach.h"
 #include "ShengCs35l43.h"
+#include "SalamiTfa9873.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
 #include "SmmuBypass.h"
@@ -88,6 +93,14 @@ constexpr uint32_t kRcg[2] = {0x18628, 0x1e010};
 // TLMM pins: secondary MI2S (function 1, 8 mA), I2C (function 2, pull-up), amplifier reset.
 constexpr unsigned kI2sPins[] = {121, 122, 123, 124}, kI2cPins[] = {52, 53, 0, 1}, kResetPin = 90;
 constexpr uint16_t kStreams[] = {0x1001, 0x1081, 0x1061};
+// salami's amplifier bus (phone DT qupv3_1 i2c@a98000; gcc-sm8550.c gcc_qupv3_wrap1_s6_clk: halt 0x18754, vote 0x52008 bit 28, RCG
+// 0x18760; pinctrl-sm8550.c: gpio48 qup1_se6 is function 2, gpio49 function 1) and its clock votes (wrapper 1 core, core 2x, ahbs, s6).
+constexpr uint64_t kTfaSe = 0x00a98000ULL;
+constexpr uint32_t kTfaRcg = 0x18760, kTfaVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 28);
+constexpr uint32_t kTfaHalts[] = {0x2327c, 0x23280, 0x23284, 0x23294, 0x18754};
+constexpr unsigned kTfaSda = 48, kTfaScl = 49;
+// PRM (q6prm.h): the MI2S internal bit clocks are 0x100 + 2 x interface (secondary 0x102).
+constexpr uint32_t kPrmClkMi2sIbit = 0x100, kPrmClkAttrCoupleNo = 1;
 // GENI I2C at 400 kHz from 19.2 MHz (i2c-qcom-geni.c): divider 2, high 5, low 11, cycle 22.
 constexpr uint32_t kSclCounters = 5u << 20 | 11u << 10 | 22u, kClkCfg = 2u << 4 | 1u;
 const int16_t kSine[64] = {0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
@@ -150,6 +163,10 @@ struct Audio {
     uint32_t ringHead, ringCount, token, handle;
     volatile uint32_t up;
     uint32_t toneMs, atten, mode;
+    bool tfa;                          // salami's TFA9873s drive the speakers (bit 16 with sheng-audio-tfa=1)
+    uint32_t prm;                      // sheng-audio-prm: 1 LPASS core vote, 2 MI2S bit clock
+    ArI2s i2s;                         // the speakers' port (sheng-audio-i2s)
+    uint16_t deviceBits;               // bits per slot on the wire
     // The shared memory of the service (ShengAudioAbi.h).
     OSSharedPtr<IOBufferMemoryDescriptor> control, outRing, inRing;
     ShengAudioControl *ctl;
@@ -280,6 +297,41 @@ bool runProgram(unsigned amp, const Cs35Step *steps, unsigned count, Cs35Run &ru
     }
 }
 
+// salami: one transfer to a TFA9873 on bus 0 (QUP1 SE6), as transfer() does for the CS35L43s.
+bool tfaTransfer(uint8_t address, const TfaAction &act, uint16_t *value) {
+    GeniI2c &g = gAudio.bus[0];
+    g.address = address;
+    const int started = act.read_length ? geni_i2c_start_read_bytes(&g, act.bytes, act.length, act.read_length)
+                                        : geni_i2c_start_write_bytes(&g, act.bytes, act.length);
+    if (started) {native_audio_stats[13] = native_audio_stats[13] + 1; return false;}
+    for (int stageLeft = 3; stageLeft > 0; ) {
+        for (unsigned i = 0; i < 1000; ++i) {
+            const int r = geni_i2c_poll(&g);
+            if (r == GeniDone) {if (value) *value = tfa_wire_value(g.rx); return true;}
+            if (r == GeniFailed) {native_audio_stats[13] = native_audio_stats[13] + 1; return false;}
+            IODelay(20);
+        }
+        const int r = geni_i2c_timeout(&g);
+        if (r != GeniPending) break;
+        --stageLeft;
+    }
+    native_audio_stats[13] = native_audio_stats[13] + 1;
+    return false;
+}
+bool tfaProgram(unsigned amp, const TfaStep *steps, unsigned count, TfaRun &run) {
+    if (count > TFA_MAX_STEPS) return false;
+    tfa_run_start(&run, steps, count);
+    for (;;) {
+        TfaAction act;
+        const int k = tfa_run_next(&run, &act);
+        if (k == TfaFinished) return true;
+        if (k == TfaWait) {IOSleep(act.delay_ms); continue;}
+        uint16_t value = 0;
+        if (!tfaTransfer(tfa_address(amp), act, &value)) return false;
+        tfa_run_result(&run, value);
+    }
+}
+
 // The DSP's audio streams in pass-through (the bypass bank the storage and touch drivers share). Programming a translating context for
 // them reset the board every time (i496 to i502, whatever bank or table): the hypervisor does not let the kernel translate them.
 bool setupSmmu() {
@@ -323,9 +375,26 @@ bool setupPins() {
     };
     for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 3u << 6);}
     // salami (sheng-audio bit 16): the secondary MI2S pins are the same (OnePlus kalama-pinctrl i2s1, gpio121-124), but the amplifiers
-    // are two NXP TFA98xx at 0x34/0x35 on QUP SE6 with reset gpio50, not the reference board's CS35L43s: their I2C pins and reset stay
-    // untouched.
-    if (gAudio.mode & 16) return true;
+    // are two NXP TFA9873s at 0x34/0x35 on QUP1 SE6 (gpio48 SDA, function 2; gpio49 SCL, function 1; 2 mA, pull-up), each with its own
+    // reset (gpio50, gpio173; active high: high 1 ms, then held low), not the reference board's CS35L43s.
+    if (gAudio.mode & 16) {
+        if (!gAudio.tfa) return true;
+        uintptr_t sda = pin(kTfaSda), scl = pin(kTfaScl);
+        if (!sda || !scl) return false;
+        wr32(sda, 0, 2u << 2 | 0u << 6 | 3u);
+        wr32(scl, 0, 1u << 2 | 0u << 6 | 3u);
+        uintptr_t reset[TFA_AMPS];
+        for (unsigned amp = 0; amp < TFA_AMPS; ++amp) {
+            reset[amp] = pin(tfa_reset_gpio(amp));
+            if (!reset[amp]) return false;
+            wr32(reset[amp], 4, 1u << 1);    // reset asserted
+            wr32(reset[amp], 0, 1u << 9);    // GPIO, output enabled, 2 mA, no pull
+        }
+        IOSleep(1);
+        for (unsigned amp = 0; amp < TFA_AMPS; ++amp) wr32(reset[amp], 4, 0);
+        IOSleep(2);
+        return true;
+    }
     for (unsigned g : kI2cPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 2u << 2 | 0u << 6 | 3u);}
     uintptr_t reset = pin(kResetPin);
     if (!reset) return false;
@@ -343,6 +412,19 @@ bool setupClocks() {
         !mapRegion(kGcc + 0x52000, 0x1000, gAudio.gccVote)) return false;
     wr32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
     for (unsigned i = 0; i < 10000 && !(rd32(gAudio.gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
+    if (gAudio.tfa) {
+        wr32(gAudio.gccVote.va, kVote1 & 0xfff, rd32(gAudio.gccVote.va, kVote1 & 0xfff) | kTfaVoteBits);
+        bool ok = false;
+        for (unsigned i = 0; i < 2000 && !ok; ++i) {
+            ok = true;
+            for (uint32_t reg : kTfaHalts) {
+                const uint32_t v = rd32((reg >> 12) == 0x18 ? gAudio.gcc18.va : gAudio.gcc23.va, reg & 0xfff);
+                if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) ok = false;
+            }
+            if (!ok) IODelay(10);
+        }
+        return ok;
+    }
     wr32(gAudio.gccVote.va, kVote1 & 0xfff, rd32(gAudio.gccVote.va, kVote1 & 0xfff) | kVote1Bits);
     if (sm8550_gcc_update32) {
         if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (kVote2 & 0xfff)),0,kVote2Bits)) return false;
@@ -362,9 +444,9 @@ bool setupClocks() {
 
 // Brings one engine to I2C at 400 kHz if the boot loader left it unconfigured, then hands it to the transfer core.
 bool setupBus(unsigned b) {
-    if (!mapRegion(kSe[b], TB_SE_SIZE, gAudio.se[b])) return false;
+    if (!mapRegion(gAudio.tfa ? kTfaSe : kSe[b], TB_SE_SIZE, gAudio.se[b])) return false;
     const uintptr_t se = gAudio.se[b].va;
-    const uintptr_t rcg = (b == 0 ? gAudio.gcc18.va : gAudio.gcc1e.va) + (kRcg[b] & 0xfff);
+    const uintptr_t rcg = (b == 0 ? gAudio.gcc18.va : gAudio.gcc1e.va) + ((gAudio.tfa ? kTfaRcg : kRcg[b]) & 0xfff);
     unsigned level = 0xff;
     for (unsigned l = 0; l < TB_DFS_LEVELS && level == 0xff; ++l) {
         const uint64_t hz = tb_dfs_level_hz(rd32(rcg, TB_RCG_PERF_CFG(l)), rd32(rcg, TB_RCG_PERF_M(l)), rd32(rcg, TB_RCG_PERF_N(l)));
@@ -386,12 +468,33 @@ bool setupBus(unsigned b) {
     }
     const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(se)};
     uint32_t config = 0;
-    if (geni_i2c_prepare(&gAudio.bus[b], &io, 0x40, &config)) return false;
+    if (geni_i2c_prepare(&gAudio.bus[b], &io, gAudio.tfa ? TFA_ADDRESS_P : 0x40, &config)) return false;
     native_audio_stats[10 + b] = (int32_t)config;
     return true;
 }
 
+// salami: identify both TFA9873s ([amps] word 0: revision), then configure them (word 1: init steps, 0 without the generated
+// container settings, which leaves them unconfigured and not counted as found).
+bool setupTfa() {
+    TfaStep steps[TFA_MAX_STEPS];
+    TfaRun run;
+    int32_t found = 0;
+    for (unsigned amp = 0; amp < TFA_AMPS; ++amp) {
+        if (!tfaProgram(amp, steps, tfa_identify_program(steps), run)) continue;
+        const uint16_t revision = run.reads[0];
+        native_audio_amps[amp][0] = revision;
+        if (!TFA_REVISIONS_KNOWN(revision)) continue;
+        const unsigned n = tfa_init_program(steps, amp, revision);
+        native_audio_amps[amp][1] = n;
+        if (!n || !tfaProgram(amp, steps, n, run)) continue;
+        found |= 1 << amp;
+    }
+    native_audio_stats[6] = found;
+    return found != 0;
+}
+
 bool setupAmps() {
+    if (gAudio.tfa) return setupTfa();
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     int32_t found = 0;
@@ -407,6 +510,21 @@ bool setupAmps() {
 }
 
 void readAmpStatus() {
+    if (gAudio.tfa) {   // [audio] lock= amplifiers with clocks, err= with a fault; [amps] words 2, 3: STATUS0, STATUS1
+        TfaStep steps[TFA_MAX_STEPS];
+        TfaRun run;
+        int32_t clocked = 0, errors = 0;
+        for (unsigned amp = 0; amp < TFA_AMPS; ++amp) {
+            if (!(native_audio_stats[6] & (1 << amp)) || !tfaProgram(amp, steps, tfa_status_program(steps), run)) continue;
+            native_audio_amps[amp][2] = run.reads[0];
+            native_audio_amps[amp][3] = run.reads[1];
+            if (run.reads[0] & TFA_STATUS0_CLKS) clocked |= 1 << amp;
+            if (TFA_STATUS0_FAULT(run.reads[0])) errors |= 1 << amp;
+        }
+        native_audio_stats[7] = clocked;
+        native_audio_stats[8] = errors;
+        return;
+    }
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     int32_t locked = 0, errors = 0;
@@ -424,6 +542,13 @@ void readAmpStatus() {
 }
 
 void powerDownAmps() {
+    if (gAudio.tfa) {
+        TfaStep steps[TFA_MAX_STEPS];
+        TfaRun run;
+        for (unsigned amp = 0; amp < TFA_AMPS; ++amp)
+            if (native_audio_stats[6] & (1 << amp)) tfaProgram(amp, steps, tfa_power_down_program(steps), run);
+        return;
+    }
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
@@ -597,6 +722,16 @@ bool graphs(uint32_t opcode) {
 }
 
 void powerUpAmps() {
+    if (gAudio.tfa) {   // after the graphs started: the power-up waits for the bit clock ([amps] word 1 becomes 0x100 | 1 if it never came)
+        TfaStep steps[TFA_MAX_STEPS];
+        TfaRun run;
+        for (unsigned amp = 0; amp < TFA_AMPS; ++amp) {
+            if (!(native_audio_stats[6] & (1 << amp))) continue;
+            const bool ok = tfaProgram(amp, steps, tfa_power_up_program(steps), run);
+            native_audio_amps[amp][1] = ok ? 0x100u | run.failed : 0x1ffu;
+        }
+        return;
+    }
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp)
@@ -605,8 +740,8 @@ void powerUpAmps() {
 
 void startOutput() {
     if (gAudio.running) return;
-    powerUpAmps();
-    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
+    if (!gAudio.tfa) powerUpAmps();   // the TFA9873s need the bit clock first: below, once the graphs run
+    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {if (!gAudio.tfa) powerDownAmps(); return;}
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
@@ -618,6 +753,7 @@ void startOutput() {
     gAudio.statusRead = false;
     gAudio.running = true;
     while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+    if (gAudio.tfa) powerUpAmps();
     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }
@@ -625,8 +761,9 @@ void startOutput() {
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
+    if (gAudio.tfa) powerDownAmps();   // before their clock stops
     graphs(AR_OP_GRAPH_STOP);
-    powerDownAmps();
+    if (!gAudio.tfa) powerDownAmps();
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -756,13 +893,34 @@ void lockSoundThread(void *, wait_result_t) {
     native_audio_service[6] = sheng_buttons_press && sheng_buttons_press(1u << 1, 150) ? 1 : -1;
 }
 
+// salami: the LPASS core vote and the MI2S bit clock (48 kHz x 2 slots x deviceBits), as UniXNU-asteroids votes them for its TFA9873s.
+// [audio] bus= second word: core status | clock status << 8 (0xff: not asked or no answer).
+void prmVotes() {
+    uint8_t b[GPR_MAX_PACKET];
+    int32_t core = 0xff, clock = 0xff;
+    if (gAudio.prm & 1) {
+        native_mic_stats[1] = -1;
+        command(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_MACRO, 1), b, AR_OP_PRM_REQUEST);
+        core = native_mic_stats[1] < 0 ? 0xff : native_mic_stats[1] & 0xff;
+    }
+    if (gAudio.prm & 2) {
+        native_mic_stats[1] = -1;
+        const uint32_t hz = kRate * 2 * gAudio.deviceBits;
+        command(ar_prm_clock_attr(b, sizeof b, AR_PRM_IID, ++gAudio.token, kPrmClkMi2sIbit + 2 * gAudio.i2s.intf, hz, kPrmClkAttrCoupleNo), b,
+                AR_OP_PRM_REQUEST);
+        clock = native_mic_stats[1] < 0 ? 0xff : native_mic_stats[1] & 0xff;
+    }
+    native_mic_stats[1] = 0;
+    native_audio_stats[11] = core | clock << 8;
+}
+
 bool openGraphs() {
     uint8_t b[GPR_MAX_PACKET];
-    const ArFormat f = {kRate, 16, kChannels};
+    const ArFormat f = {kRate, 16, kChannels}, device = {kRate, gAudio.deviceBits, kChannels};
     if (!command(ar_open_speaker_device(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) {fail(54); return false;}
-    if (!command(ar_config_speaker_device(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) {fail(55); return false;}
+    if (!command(ar_config_speaker_device(b, sizeof b, kPort, ++gAudio.token, &device, &gAudio.i2s), b, AR_OP_SET_CFG)) {fail(55); return false;}
     if (!command(ar_open_playback_stream(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) {fail(56); return false;}
-    if (!command(ar_config_playback_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) {fail(57); return false;}
+    if (!command(ar_config_playback_stream(b, sizeof b, kPort, ++gAudio.token, &f, &device), b, AR_OP_SET_CFG)) {fail(57); return false;}
     if (!command(ar_config_playback_shmem(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) {fail(58); return false;}
     if (!command(ar_map(b, sizeof b, kPort, ++gAudio.token, gAudio.dspAddr, kBufferBytes), b, AR_OP_MEM_MAP)) {fail(53); return false;}
     return true;
@@ -1092,7 +1250,13 @@ void audioThread(void *, wait_result_t) {
     stage(20);
     if (!setupPins()) {fail(20); return;}
     stage(30);
-    if (!(gAudio.mode & 16)) {   // salami: no CS35L43 amplifiers (no amplifier is powered; the DSP path and the service still run)
+    if (gAudio.tfa) {            // salami: the TFA9873s on their 1.8 V rail and QUP1 SE6
+        if (!micRail()) {fail(32); return;}
+        if (!setupClocks()) {fail(30); return;}
+        if (!setupBus(0)) {fail(31); return;}
+        stage(40);
+        if (!setupAmps()) {fail(40); return;}
+    } else if (!(gAudio.mode & 16)) {   // salami with sheng-audio-tfa=0: no amplifier is powered; the DSP path and the service still run
         if (!setupClocks()) {fail(30); return;}
         if (!setupBus(0) || !setupBus(1)) {fail(31); return;}
         stage(40);
@@ -1106,6 +1270,7 @@ void audioThread(void *, wait_result_t) {
     stage(51);
     if (!dspReady()) return;
     stage(52);
+    if (gAudio.tfa) prmVotes();
     if (!openGraphs()) return;
     stage(56);
     if (gAudio.toneMs) playTone();
@@ -1161,6 +1326,18 @@ extern "C" void sheng_audio_probe(void) {
     gAudio.atten = 30;
     PE_parse_boot_argn("sheng-audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     PE_parse_boot_argn("sheng-audio-atten", &gAudio.atten, sizeof gAudio.atten);
+    // salami: sheng-audio-tfa (default 1) drives the TFA9873s; sheng-audio-prm (default 3) its PRM votes; sheng-audio-i2s the speaker
+    // port as interface | data lines << 8 | slot bits << 16 (default secondary MI2S, SD1, 32-bit slots for the TFAs, 16 otherwise).
+    uint32_t tfa = 1, port = AR_I2S_SECONDARY | AR_I2S_SD1 << 8;
+    PE_parse_boot_argn("sheng-audio-tfa", &tfa, sizeof tfa);
+    gAudio.tfa = (mode & 16) && tfa;
+    port |= (gAudio.tfa ? 32u : 16u) << 16;
+    gAudio.prm = 3;
+    PE_parse_boot_argn("sheng-audio-prm", &gAudio.prm, sizeof gAudio.prm);
+    PE_parse_boot_argn("sheng-audio-i2s", &port, sizeof port);
+    gAudio.i2s.intf = port & 0xff;
+    gAudio.i2s.lines = (uint16_t)((port >> 8) & 0xff);
+    gAudio.deviceBits = (port >> 16) == 32 ? 32 : 16;
     native_audio_stats[0] = 1;
     if (!sheng_adsp_channel || !sheng_adsp_send) {fail(1); return;}
     gAudio.lock = IOLockAlloc();

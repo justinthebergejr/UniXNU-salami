@@ -46,13 +46,15 @@ static const char lite_jobs[]=
 // salami: sheng-aks-sls=3 reports MobileKeyBag's "no passcode" lock state, as the reference board's command line does (aks-sls=3).
 // Without it lockdownd refuses to pair over USB even after Trust is tapped (idevicepair: "the user denied the trust dialog",
 // 2026-12-04); here because the boot line is at its 1000-byte limit.
-// sheng-audio=17 (off for now, see board.toml audio_tool): the audio service and DSP playback path without the reference board's CS35L43 amplifiers (AudioProbe.cpp bit 16),
-// so iOS has an audio output device and routes to Bluetooth (AirPods) work; the speakers stay silent until the TFA98xx driver.
+// sheng-audio=19: the DSP playback path with salami's TFA9873 speaker amplifiers (AudioProbe.cpp bit 16, sheng-audio-tfa=1,
+// SalamiTfa9873.c) and a 750 Hz test tone through both speakers once the DSP is up (bit 2; 2.5 s at -18 dBFS). The audio server plug-in
+// stays off (board.toml audio_tool), so iOS's own sounds do not reach it yet. Boot menu: "no speaker amps" (sheng-audio-tfa=0), "no
+// audio" (sheng-audio=0).
 // sheng-gpu-dcvs-min=4 (401 MHz floor instead of 220) and sheng-gpu-dcvs-boost-ms=1000 (the top level for 1 s after a touch, the
 // reference board's value, so a fling's momentum is drawn fast too): salami drew about 17 frames a second under a finger (diag 2026-12-04).
 // sheng-backlight=2: panel brightness by DCS 0x51 through DSI0 (AstonPanel.cpp, salami's AMB670YF07 levels).
 // appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
-char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-audio=19 sheng-audio-tfa=1 sheng-audio-tone-ms=2500 sheng-audio-atten=18 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

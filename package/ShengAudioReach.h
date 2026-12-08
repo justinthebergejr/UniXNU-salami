@@ -51,16 +51,29 @@ extern "C" {
 
 typedef struct {
     uint32_t rate;           /* Hz */
-    uint16_t bits;           /* 16 */
+    uint16_t bits;           /* 16 or 32 */
     uint16_t channels;       /* 1 or 2 */
 } ArFormat;
+
+/* The speakers' I2S port (from UniXNU-asteroids): interface index (0 primary, 1 secondary MI2S), data line mask (bit 0 SD0, bit 1 SD1).
+ * The SoC drives the bit clock and word select. sheng and salami: secondary MI2S, SD1. */
+typedef struct {
+    uint32_t intf;
+    uint16_t lines;
+} ArI2s;
+#define AR_I2S_PRIMARY 0u
+#define AR_I2S_SECONDARY 1u
+#define AR_I2S_SD0 1u
+#define AR_I2S_SD1 2u
 
 /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
  * port: the GPR port the answers come back to; token: echoed in the answer. */
 uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* f: the format on the wire (the converter's output; 32-bit slots for salami's TFA9873s). */
+uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArI2s *i2s);
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* f: the stream's format (the decoder's output); device: the speaker device's (the converter's output). */
+uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArFormat *device);
 uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 uint32_t ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* channel_mask: codec DMA channels in use (bit 0 first channel). */

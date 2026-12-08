@@ -58,3 +58,6 @@ local.toml
 
 # salami: tools/salami-collect.sh output (device facts, getprop, partition table, pulled ZAP image)
 /collect/
+
+# Generated from the vendor TFA container (scripts/prepare-salami-tfa.py)
+/package/SalamiTfaConfig.h
