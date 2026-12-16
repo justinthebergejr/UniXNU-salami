@@ -37,15 +37,14 @@ fi
 say "boot menu switches"
 # Each entry boots the same image with one more feature switched off (a KEY=0 on the command line beats the built-in argument), so a
 # stacked build that misbehaves is narrowed down on the phone, without a rebuild.
-# SALAMI_DEFAULT=<id> boots that entry unless another is picked (SALAMI_DEFAULT=v-quiet: the amplifier test without the boot tone).
+# SALAMI_DEFAULT=<id> boots that entry unless another is picked (SALAMI_DEFAULT=v-store: the App Store test).
+# The phone's screen shows about five entries after iOS: keep the list that short (switches without an entry still work on the line).
 python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 --default "${SALAMI_DEFAULT:-xnu}" \
-  --variant 'v-noappsync|iOS - no AppSync (brightness)|appsync=0 !log-audio' \
-  --variant 'v-nobacklight|iOS - no brightness driver|sheng-backlight=0 !log-audio' \
-  --variant 'v-oldscan|iOS - old Wi-Fi scan|sheng-wifi-scan=0 !log-audio' \
-  --variant 'v-quiet|iOS - silent speaker test|sheng-audio-atten=90 !log-wifi' \
+  --variant 'v-genitouch|iOS - GENI touch test|sheng-touch-geni=1 log-input=1 !log-audio !log-wifi' \
+  --variant 'v-store|iOS - App Store service test|sheng-store=1 !log-audio' \
   --variant 'v-notfa|iOS - no speaker amps|sheng-audio-tfa=0 !log-wifi' \
-  --variant 'v-noaudio|iOS - no audio path|sheng-audio=0 !log-audio' \
-  --variant 'v-safe|iOS - safe (no AppSync, brightness, Wi-Fi log, audio)|appsync=0 sheng-backlight=0 sheng-touch-us=3 sheng-wifi-scan=0 sheng-audio=0 !log-audio !log-wifi' \
+  --variant 'v-nofreeze|iOS - wallpaper freeze off|sheng-no-freeze-wallpaper=1 !log-wifi' \
+  --variant 'v-battdbg|iOS - battery+power debug log|log-power=1 !log-wifi' \
   | tail -1
 
 say "root image with the payload"

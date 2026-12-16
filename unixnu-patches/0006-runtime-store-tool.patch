@@ -1,0 +1,23 @@
+--- a/scripts/build-boot-runtime.py	2026-12-15 00:54:06
++++ b/scripts/build-boot-runtime.py	2026-12-15 00:54:06
+@@ -334,6 +334,20 @@
+             wifi = work / 'wifi'
+             run(sys.executable, Path(request['device']) / request['wifi_tool'], wifi, request['wifi_target'])
+             extra = []
++            # App Store shim (docs/appstore-port.md): its binaries join the addon and its owner launchd jobs the merged cache
++            # below, next to the Wi-Fi jobs. Milestone 1 stages a placeholder daemon; it self-gates on sheng-store.
++            if request.get('store_tool'):
++                store = work / 'store'
++                run(sys.executable, Path(request['device']) / request['store_tool'], store, request['store_target'])
++                store_report = json.loads((store / 'report.json').read_text())
++                for name, relative in store_report['directories'].items():
++                    if (not name or Path(name).is_absolute() or '..' in Path(name).parts or
++                            Path(relative).is_absolute() or '..' in Path(relative).parts):
++                        raise ValueError('invalid store runtime directory')
++                    extra += [name, store / relative]
++                for job in sorted((store / store_report.get('daemons_prefix', 'daemons')).glob('*.plist')):
++                    shutil.copy2(job, wifi / 'daemons' / job.name)
++                (out / 'store-service.json').write_bytes((store / 'report.json').read_bytes())
+             wifi_report = json.loads((wifi / 'report.json').read_text())
+             if wifi_report.get('firmware_prefix'):
+                 extra += [wifi_report['firmware_prefix'], wifi / 'firmware']

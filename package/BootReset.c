@@ -49,15 +49,15 @@ static void unmap_all(struct reset_maps *m) {
   if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
   memset(m, 0, sizeof *m);
 }
-// Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
-static int open_maps(struct reset_maps *m, int want_write) {
+// Maps the arbiter, finds a peripheral's APID and maps its observer (and, when asked, read/write) channels.
+static int open_maps(struct reset_maps *m, uint32_t ppid, int want_write) {
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
   m->a.core = map(SpmiCore, SpmiCoreSize);
   m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
   if (!m->a.core || !m->a.cnfg) return 1;
-  m->find = br_find(&m->a, &m->f);
+  m->find = br_find_ppid(&m->a, ppid, &m->f);
   if (m->find) return 2;
   m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
   m->obs = map(SpmiObsrvr, m->obs_size);
@@ -70,6 +70,32 @@ static int open_maps(struct reset_maps *m, int want_write) {
   return 0;
 }
 
+// Salami PMK8550 SID 0, RTC peripheral 0x61. Expose the hardware count for comparison with Android's wall clock.
+void salami_rtc_probe(char *text, unsigned cap) {
+  struct reset_maps m;
+  uint32_t seconds = 0;
+  const int open_rc = open_maps(&m, 0x061, 0);
+  const int read_rc = open_rc ? -1 : br_read_rtc(m.obs, &m.a, m.f.apid, &seconds);
+  snprintf(text, cap, "PMK8550 seconds=%u open=%d find=%d apid=%d read=%d",
+           seconds, open_rc, m.find, m.find ? -1 : m.f.apid, read_rc);
+  unmap_all(&m);
+}
+
+// Salami PM8550B SID 7. Read each peripheral's type and subtype through the observer channel.
+void salami_haptics_probe(char *text, unsigned cap) {
+  int rc[3], apid[3];
+  uint32_t id[3] = {0};
+  for (unsigned i = 0; i < 3; ++i) {
+    struct reset_maps m;
+    const int open_rc = open_maps(&m, 0x7f0 + i, 0);
+    apid[i] = m.find ? -1 : m.f.apid;
+    rc[i] = open_rc ? -open_rc : br_read_word(m.obs, &m.a, apid[i], 0x04, 2, &id[i]);
+    unmap_all(&m);
+  }
+  snprintf(text, cap, "PM8550B f0 apid=%d id=%04x rc=%d f1 apid=%d id=%04x rc=%d f2 apid=%d id=%04x rc=%d",
+           apid[0], id[0] & 0xffffu, rc[0], apid[1], id[1] & 0xffffu, rc[1], apid[2], id[2] & 0xffffu, rc[2]);
+}
+
 // The arbiter and the SDAM cell, read only. Fills text; returns 0 when the cell can be written (version known, APID found, owned by this EE).
 int boot_reset_probe(char *text, unsigned cap) {
   const uint64_t ver = psci(PsciVersion, 0);
@@ -77,7 +103,7 @@ int boot_reset_probe(char *text, unsigned cap) {
                 f2_64 = (int64_t)psci(PsciFeatures, PsciSystemReset2_64);
   struct reset_maps m;
   uint8_t cell = 0xff;
-  int open_rc = open_maps(&m, 0), read_rc = -1;
+  int open_rc = open_maps(&m, BR_SDAM_PPID, 0), read_rc = -1;
   if (!open_rc) read_rc = br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &cell);
   const int writable = !open_rc && !read_rc && m.f.owner == m.a.ee;
   snprintf(text, cap, "psci v%x reset=%lld reset2_32=%lld reset2_64=%lld | spmi v%08x apids=%u open=%d find=%d apid=%d owner=%d sdam48=%02x read=%d ok=%d",
@@ -92,7 +118,7 @@ int boot_reset_probe(char *text, unsigned cap) {
 int boot_reset_mark_bootloader(char *text, unsigned cap) {
   struct reset_maps m;
   uint8_t before = 0xff, after = 0xff;
-  int rc = open_maps(&m, 1);
+  int rc = open_maps(&m, BR_SDAM_PPID, 1);
   if (rc) {snprintf(text, cap, "mark refused: open=%d find=%d", rc, m.find); unmap_all(&m); return rc;}
   if (m.f.owner != m.a.ee) {snprintf(text, cap, "mark refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
@@ -141,7 +167,7 @@ int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
 int boot_reset_bootloader(char *text, unsigned cap) {
   struct reset_maps m;
   uint8_t before = 0xff, after = 0xff;
-  int rc = open_maps(&m, 1);
+  int rc = open_maps(&m, BR_SDAM_PPID, 1);
   if (rc) {
     snprintf(text, cap, "reset refused: open=%d find=%d", rc, m.find);
     unmap_all(&m);

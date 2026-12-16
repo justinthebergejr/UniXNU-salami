@@ -55,13 +55,29 @@ static inline int br_wait(volatile uint32_t *base) {
   return 1;
 }
 // One byte of the peripheral through the observer channel of this EE. obs/chn point at the channel bases (not the apid's channel).
-static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t *value) {
+static inline int br_read_word(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t count, uint32_t *value) {
   volatile uint32_t *ch = obs + (BR_OBS_EE_STRIDE * a->ee + BR_OBS_APID_STRIDE * (uint32_t)apid) / 4;
-  ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, byte_addr, 0);
+  ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, byte_addr, count - 1);
   int rc = br_wait(ch);
   if (rc) return rc;
-  *value = (uint8_t)ch[BR_RDATA0 / 4];
+  *value = ch[BR_RDATA0 / 4];
   return 0;
+}
+static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t *value) {
+  uint32_t word;
+  int rc = br_read_word(obs, a, apid, byte_addr, 1, &word);
+  if (!rc) *value = (uint8_t)word;
+  return rc;
+}
+// PMK8550 latches four little-endian counter bytes. Check for a carry during the read.
+static inline int br_read_rtc(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint32_t *seconds) {
+  uint32_t sample;
+  uint8_t lsb;
+  int rc = br_read_word(obs, a, apid, 0x48, 4, &sample);
+  if (!rc) rc = br_read8(obs, a, apid, 0x48, &lsb);
+  if (!rc && lsb < (uint8_t)sample) rc = br_read_word(obs, a, apid, 0x48, 4, &sample);
+  if (!rc) *seconds = sample;
+  return rc;
 }
 static inline int br_write8(volatile uint32_t *chn, int apid, uint8_t byte_addr, uint8_t value) {
   volatile uint32_t *ch = chn + (BR_CHNL_APID_STRIDE * (uint32_t)apid) / 4;

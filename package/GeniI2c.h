@@ -14,6 +14,7 @@ extern "C" {
 /* Serial engine registers (offsets in the engine's 16 KiB window). */
 #define GENI_FW_REVISION 0x68u
 #define GENI_IF_DISABLE 0x64u
+#define GENI_STATUS 0x40u
 #define GENI_CLK_CFG 0x48u
 #define GENI_BYTE_GRAN 0x254u
 #define GENI_DMA_MODE 0x258u
@@ -30,23 +31,29 @@ extern "C" {
 #define GENI_M_IRQ_EN 0x614u
 #define GENI_M_IRQ_CLEAR 0x618u
 #define GENI_TX_FIFO 0x700u
+#define GENI_TX_FIFO_STATUS 0x800u
 #define GENI_RX_FIFO 0x780u
 #define GENI_RX_FIFO_STATUS 0x804u
 #define GENI_TX_WATERMARK 0x80cu
+#define GENI_RX_WATERMARK 0x810u
+#define GENI_RX_RFR_WATERMARK 0x814u
+#define GENI_HW_PARAM_1 0xe28u
 #define GENI_SE_IRQ_EN 0xe1cu
 
 /* M_IRQ bits. */
-#define GENI_M_CMD_DONE (1u << 0)
-#define GENI_M_CMD_OVERRUN (1u << 1)
-#define GENI_M_ILLEGAL_CMD (1u << 2)
-#define GENI_M_CMD_FAILURE (1u << 3)
-#define GENI_M_CMD_CANCEL (1u << 4)
-#define GENI_M_CMD_ABORT (1u << 5)
+#define GENI_I2C_M_CMD_DONE (1u << 0)
+#define GENI_I2C_M_CMD_OVERRUN (1u << 1)
+#define GENI_I2C_M_ILLEGAL_CMD (1u << 2)
+#define GENI_I2C_M_CMD_FAILURE (1u << 3)
+#define GENI_I2C_M_CMD_CANCEL (1u << 4)
+#define GENI_I2C_M_CMD_ABORT (1u << 5)
 #define GENI_M_GP_IRQ (0x3fu << 9)      /* I2C: NACK, bus error, arbitration lost and the like */
+#define GENI_M_RX_WATERMARK (1u << 26)
+#define GENI_M_RX_LAST (1u << 27)
 #define GENI_M_TX_WATERMARK (1u << 30)
-#define GENI_M_ERRORS (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | GENI_M_GP_IRQ)
+#define GENI_I2C_M_ERRORS (GENI_I2C_M_CMD_OVERRUN | GENI_I2C_M_ILLEGAL_CMD | GENI_I2C_M_CMD_FAILURE | GENI_M_GP_IRQ)
 /* What the engine is set to raise its line for. */
-#define GENI_M_IRQ_WANTED (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT | GENI_M_TX_WATERMARK)
+#define GENI_M_IRQ_WANTED (GENI_I2C_M_CMD_DONE | GENI_I2C_M_ERRORS | GENI_I2C_M_CMD_CANCEL | GENI_I2C_M_CMD_ABORT | GENI_M_TX_WATERMARK)
 #define GENI_SE_M_IRQ_EN (1u << 2)
 #define GENI_CMD_CTRL_ABORT (1u << 1)
 #define GENI_CMD_CTRL_CANCEL (1u << 2)
@@ -75,11 +82,20 @@ typedef struct {
     uint32_t rx;                     /* the bytes read, first byte in bits 7:0 */
     uint32_t error_status;           /* the M_IRQ status of the last failure */
     uint32_t done, failed, timeouts, stray;
+    const uint8_t *stream_tx;
+    uint8_t *stream_rx;
+    uint32_t stream_remaining;
+    uint8_t streaming;
 } GeniI2c;
 
 /* Checks the engine runs the I2C firmware with its clock and timing set (the boot loader's), selects FIFO mode with 8-bit packing and
  * enables the interrupts this core needs. Returns 0, or -1 when the engine is not usable. *config: proto << 24 | M_CLK_CFG bits 23:0. */
 int geni_i2c_prepare(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *config);
+/* Polling-only FIFO mode for standalone messages, with the engine's IRQ output masked.
+ * The buffer stays valid until the transfer completes, fails or is aborted. */
+int geni_i2c_prepare_stream(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *config);
+int geni_i2c_start_stream_write(GeniI2c *g, const uint8_t *bytes, uint32_t length);
+int geni_i2c_start_stream_read(GeniI2c *g, uint8_t *bytes, uint32_t length);
 int geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value);
 int geni_i2c_start_read(GeniI2c *g, uint8_t reg);
 /* Multi-byte forms for devices with wider registers: write 1..8 bytes; or write 1..4 bytes (holding the stop condition), then read 1..4

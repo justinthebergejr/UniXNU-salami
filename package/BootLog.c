@@ -136,6 +136,7 @@ extern volatile uint32_t native_adreno_wptr_fence[4] __attribute__((weak_import)
 extern volatile uint64_t native_adreno_wait_outer[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_export_stats[4] __attribute__((weak_import));
 extern volatile int32_t native_touch_strokes[16][7] __attribute__((weak_import));
+extern char native_touch_trace[8][120] __attribute__((weak_import));
 extern volatile uint32_t native_touch_stroke_count __attribute__((weak_import));
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
@@ -285,6 +286,8 @@ extern char native_adreno_metal_rows[48][96] __attribute__((weak_import));
 extern unsigned native_legacy_state_words(char *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_view_diag[6] __attribute__((weak_import));
 extern int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
+extern void salami_rtc_probe(char *, unsigned) __attribute__((weak_import));
+extern void salami_haptics_probe(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
@@ -295,6 +298,7 @@ extern volatile uint32_t native_adreno_import_persistent[2] __attribute__((weak_
 extern volatile uint64_t native_adreno_import_fail_pa __attribute__((weak_import)), native_adreno_import_fail_offset __attribute__((weak_import));
 // What the reset probe and the autoreset attempt saw, for the [reset] section of the log.
 static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log_reset_mark[64], boot_log_reset_watchdog[120];
+static char boot_log_rtc_text[96], boot_log_haptics_text[144];
 // The kernel message buffer (bsd/sys/msgbuf.h); only these leading fields are read.
 struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};
 extern struct boot_log_msgbuf *msgbufp;
@@ -1643,6 +1647,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   }
   // Touch strokes in panel pixels as the digitizer published them (y mirrored, 0 = the edge the UI calls top): where each finger came
   // down and lifted, how long and over how many frames, and the extent of every contact so far (edge gestures need the outer pixels).
+  if (&native_touch_trace && native_touch_trace[4][0]) {
+    at = put(out, at, cap, "[touch]", 8);
+    at = put(out, at, cap, native_touch_trace[4], sizeof native_touch_trace[4]);
+  }
   if (&native_touch_stroke_count && &native_touch_strokes && &native_touch_extent && native_touch_stroke_count) {
     char row[160];
     const uint32_t n = native_touch_stroke_count;
@@ -1810,6 +1818,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (boot_log_reset_watchdog[0]) at = put(out, at, cap, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);
     if (boot_log_reset_result[0]) at = put(out, at, cap, boot_log_reset_result, sizeof boot_log_reset_result);
   }
+  if (boot_log_rtc_text[0]) {
+    at = put(out, at, cap, "[rtc]", 6);
+    at = put(out, at, cap, boot_log_rtc_text, sizeof boot_log_rtc_text);
+  }
+  if (boot_log_haptics_text[0]) {
+    at = put(out, at, cap, "[haptics]", 10);
+    at = put(out, at, cap, boot_log_haptics_text, sizeof boot_log_haptics_text);
+  }
   if (boot_diag_status) {
     char row[120];
     snprintf(row, sizeof row, "[diag] status=%d files=%u skipped=%u errors=%u bytes=%u first=%u alloc=%u", boot_diag_status, &boot_diag_files ? boot_diag_files : 0,
@@ -1891,6 +1907,7 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"wifi", LogWifi}, {"qrtr", LogWifi},
   {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
   {"touch", LogInput}, {"hid", LogInput},
+  {"rtc", LogPower}, {"haptics", LogPower},
   {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
 };
 static unsigned log_tag_group(const char *tag) {
@@ -1957,6 +1974,11 @@ static void writer(void *arg, wait_result_t result) {
   if (&boot_reset_probe) {
     reset_ok = boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0;
     PE_parse_boot_argn("sheng-autoreset", &autoreset, sizeof autoreset);
+  }
+  uint32_t pmic_probe = 0;
+  if (PE_parse_boot_argn("sheng-salami-pmic", &pmic_probe, sizeof pmic_probe) && pmic_probe == 1) {
+    if (&salami_rtc_probe) salami_rtc_probe(boot_log_rtc_text, sizeof boot_log_rtc_text);
+    if (&salami_haptics_probe) salami_haptics_probe(boot_log_haptics_text, sizeof boot_log_haptics_text);
   }
   // sheng-diag=1 turns every diagnostic on: the kernel's rings and samplers (started from boot_diag_shot_tick), the scene screenshots and
   // the export of the diagnostic files, once, 25 s before sheng-autoreset (sheng-diag-export=<seconds of log time> moves it). Without it

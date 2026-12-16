@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
+#include "GeniI2c.h"
 extern "C" {
 #include "GeniSpi.h"
 #include "S3910.h"
@@ -139,6 +140,10 @@ struct Session {
     int loopRc = 99;                  // engine loopback self-test (99 = not run)
     uint8_t loopRx[8];
     struct geni_spi spi;
+    GeniI2c touchI2c;
+    bool useGeni;
+    int geniRc;
+    uint32_t geniConfig;
     uint8_t *tx = nullptr, *rx = nullptr;
     struct s3910 tc;
     uint32_t vals[40];
@@ -371,7 +376,7 @@ bool snapshot(Session &s) {
     return true;
 }
 
-bool enable(Session &s) {
+bool enableQupClock(Session &s) {
     mark(s, 2);
     // GPLL0 feeds the DFS levels; vote for it (a shared vote, not an exclusive enable) and wait for lock.
     wr32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(s.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
@@ -395,7 +400,11 @@ bool enable(Session &s) {
     s.vals[3] = rd32(s.gccHalt.va, TB_HALT_CORE & 0xfff);
     s.vals[4] = rd32(s.gccHalt.va, TB_HALT_CORE_2X & 0xfff);
     s.vals[5] = rd32(s.gccS4.va, TB_HALT_S4 & 0xfff);
-    if (!ok) {fail(2, -110); return false;}   // never touch the engine without running clocks
+    return ok;   // never touch the engine without running clocks
+}
+
+bool enable(Session &s) {
+    if (!enableQupClock(s)) {fail(2, -110); return false;}
     const uint32_t cfg = tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_6MA);
     for (unsigned i = 0; i < 4; ++i) wr32(s.tlmmSpi.va, i * TB_GPIO_STRIDE, cfg);
     for (unsigned i = 0; i < 4; ++i) s.vals[9 + i] = rd32(s.tlmmSpi.va, i * TB_GPIO_STRIDE);
@@ -564,12 +573,12 @@ bool startController(Session &s) {
 
 // ---- salami (OnePlus 11): Synaptics S3908, TouchComm v1 over I2C ------------------------------------------------------------------
 // Wiring (degdag/tcmkbd hardware map, README "What carries over"): I2C address 0x4B on gpio44 SDA / gpio45 SCL, the pins of QUP1 SE4
-// used here as plain GPIOs (the serial engine is never switched on); reset gpio24, ATTN gpio25, AVDD gpio10, VCC ldob4 - the same
+// used here as plain GPIOs by default; reset gpio24, ATTN gpio25, AVDD gpio10, VCC ldob4 - the same
 // pins and rails as the S3910 path, so powerUp() and armTouchIrq() are shared. The command order and the report layout follow
 // hangkiki/hackios-xnu-kernel xnu/files/bsd/dev/martini_synaptics.c (OnePlus 9RT, the same S3908 on I2C 0x4B, APSL 2.0), measured on
 // that phone: exit deep sleep, the vendor touch report configuration, enable report 0x11; a touch report is a 31-byte gesture block
 // followed by 5 bytes per object (index | class << 4, x, y). This is an independent implementation against those facts.
-// Selected with sheng-touch-chip=3908 together with sheng-touch=4; stages 1 and 2 (QUP clocks, GENI) are skipped for it.
+// Selected with sheng-touch-chip=3908 together with sheng-touch=4. sheng-touch-geni=1 tries the FIFO transport.
 unsigned gChip;
 constexpr uint8_t kTcmAddress = 0x4b;
 constexpr unsigned kTcmPayload = 512;
@@ -650,8 +659,82 @@ void i2cRing(Session &s, bool read, const uint8_t *data, size_t len, int rc) {
     for (unsigned k = 0; k < 8; ++k) {s.ringTx[i][k] = (!read && k < len) ? data[k] : 0; s.ringRx[i][k] = (read && k < len && !rc) ? data[k] : 0;}
     if (rc && !s.lastRc) {s.lastRc = rc; s.lastLen = static_cast<uint32_t>(len);}
 }
+
+bool setupTouchGeni(Session &s) {
+    if (!enableQupClock(s)) {s.geniRc = -110; return false;}
+    if (!mapRegion(TB_SE_BASE, TB_SE_SIZE, s.se)) {s.geniRc = -12; return false;}
+    const uintptr_t se = s.se.va;
+    const uint32_t clock = rd32(se, GENI_CLK_CFG);
+    const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xffu;
+    s.geniConfig = (proto << 24) | (clock & 0xffffffu);
+    if (proto != GENI_PROTO_I2C || (rd32(se, GENI_IF_DISABLE) & 1u) || (rd32(se, GENI_STATUS) & 1u)) {
+        s.geniRc = -19;
+        return false;
+    }
+    if (!(clock & 1u) || !rd32(se, GENI_SCL_COUNTERS)) {
+        unsigned level = 0;
+        while (level < TB_DFS_LEVELS && s.levelHz[level] != 19200000u) ++level;
+        if (level == TB_DFS_LEVELS) {s.geniRc = -22; return false;}
+        // Same 19.2 MHz source and 400 kHz timing as the salami audio I2C engines.
+        wr32(se, 0x28, rd32(se, 0x28) | 0x7fu);
+        wr32(se, 0xe30, rd32(se, 0xe30) | 0xfu);
+        wr32(se, 0x24, 0x7fu);
+        wr32(se, 0x20, 1u);
+        wr32(se, 0xe18, 0);
+        wr32(se, 0x7c, level);
+        wr32(se, GENI_CLK_CFG, 2u << 4 | 1u);
+        wr32(se, GENI_SCL_COUNTERS, 5u << 20 | 11u << 10 | 22u);
+    }
+    const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(se)};
+    if (geni_i2c_prepare_stream(&s.touchI2c, &io, kTcmAddress, &s.geniConfig)) {
+        s.geniRc = -19;
+        return false;
+    }
+    // The salami DTB uses QUP1 SE4 lines 0 and 1, both with 2 mA drive and pull-up.
+    const uint32_t cfg = tb_pin_cfg(TB_FUNC_QUP1_SE4, 0) | 3u;
+    wr32(s.tlmmSpi.va, 0, cfg);
+    wr32(s.tlmmSpi.va, TB_GPIO_STRIDE, cfg);
+    s.useGeni = true;
+    return true;
+}
+
+int touchGeniTransfer(Session &s, uint8_t *rx, const uint8_t *tx, uint32_t len) {
+    GeniI2c &bus = s.touchI2c;
+    const int started = rx ? geni_i2c_start_stream_read(&bus, rx, len) : geni_i2c_start_stream_write(&bus, tx, len);
+    if (started) {s.geniRc = -5; return s.geniRc;}
+    for (unsigned phase = 0; phase < 3; ++phase) {
+        const uint32_t start = touchMs();
+        const unsigned timeout = phase == 0 ? 50 : 5;
+        do {
+            const int result = geni_i2c_poll(&bus);
+            if (result == GeniDone) return 0;
+            if (result == GeniFailed) {
+                s.geniRc = bus.error == GeniErrTimeout ? -110 : -5;
+                return s.geniRc;
+            }
+            assert_wait_timeout((event_t)&bus, THREAD_UNINT, 100, NSEC_PER_USEC);
+            thread_block(THREAD_CONTINUE_NULL);
+        } while (touchMs() - start < timeout);
+        geni_i2c_timeout(&bus);
+    }
+    s.geniRc = -110;
+    return s.geniRc;
+}
+
+void touchGeniFallback(Session &s) {
+    s.useGeni = false;
+    i2cLine(i2cPin(s, TB_GPIO_SPI_MISO), true);
+    i2cLine(i2cPin(s, TB_GPIO_SPI_MOSI), true);
+    gI2cUs = 3;
+}
+
 // -6: no ACK for the address (nobody at 0x4B), -5: a later byte or the clock failed.
 int i2cRead(Session &s, uint8_t *buf, size_t len) {
+    if (s.useGeni) {
+        const int rc = touchGeniTransfer(s, buf, nullptr, static_cast<uint32_t>(len));
+        i2cRing(s, true, buf, len, rc);
+        return rc;
+    }
     const uintptr_t sda = i2cPin(s, TB_GPIO_SPI_MISO), scl = i2cPin(s, TB_GPIO_SPI_MOSI);
     int rc = 0;
     if (!i2cStart(sda, scl)) rc = -5;
@@ -663,6 +746,11 @@ int i2cRead(Session &s, uint8_t *buf, size_t len) {
     return rc;
 }
 int i2cWrite(Session &s, const uint8_t *buf, size_t len) {
+    if (s.useGeni) {
+        const int rc = touchGeniTransfer(s, nullptr, buf, static_cast<uint32_t>(len));
+        i2cRing(s, false, buf, len, rc);
+        return rc;
+    }
     const uintptr_t sda = i2cPin(s, TB_GPIO_SPI_MISO), scl = i2cPin(s, TB_GPIO_SPI_MOSI);
     int rc = 0;
     if (!i2cStart(sda, scl)) rc = -5;
@@ -721,6 +809,8 @@ int tcmCommand(Session &s, uint8_t command, const uint8_t *data, unsigned length
 }
 bool startS3908(Session &s) {
     mark(s, 7);
+    gTcm = Tcm{};
+    s.tc.ready = 0;
     s.tc.version = 1;
     // After reset the controller queues its identify report (0x10): mode 1 is the application firmware.
     for (unsigned n = 0; n < 20; ++n) {
@@ -753,6 +843,7 @@ bool startS3908(Session &s) {
     s.tc.stage = "S3908 ready";
     s.tc.detail = static_cast<uint32_t>(gTcm.rcSleep & 0xff) << 24 | static_cast<uint32_t>(gTcm.rcInfo & 0xff) << 16 |
         static_cast<uint32_t>(gTcm.rcConfig & 0xff) << 8 | static_cast<uint32_t>(gTcm.rcEnable & 0xff);
+    if (s.useGeni && (s.geniRc || gTcm.rcEnable)) return false;
     if (!gTcm.maxX || !gTcm.maxY) {s.tc.stage = "no limits"; fail(7, -71); return false;}
     s.tc.ready = 1;
     return true;
@@ -832,11 +923,28 @@ static void s3908Row(const Session &s) {
         (s.ringLen[i] & 0x8000) ? s.ringRx[i][0] : s.ringTx[i][0], (s.ringLen[i] & 0x8000) ? s.ringRx[i][1] : s.ringTx[i][1],
         (s.ringLen[i] & 0x8000) ? s.ringRx[i][2] : s.ringTx[i][2], (s.ringLen[i] & 0x8000) ? s.ringRx[i][3] : s.ringTx[i][3]);
 }
-static void s3908Rows(const Session &s) {rows(s); s3908Row(s);}
+static void s3908Rows(const Session &s) {
+    rows(s);
+    s3908Row(s);
+    if (s.geniConfig || s.geniRc) {
+        snprintf(native_touch_trace[4], sizeof native_touch_trace[4],
+            "TCH bus=%s geni_cfg=%08x rc=%d irq=%08x done=%u failed=%u",
+            s.useGeni ? "GENI" : "GPIO", s.geniConfig, s.geniRc, s.touchI2c.error_status, s.touchI2c.done, s.touchI2c.failed);
+    }
+}
 
 static void s3908Loop(Session &s, unsigned stage) {
     if (stage < 3) return;
-    if (!powerUp(s) || !startS3908(s)) {s3908Rows(s); return;}
+    if (!powerUp(s)) {s3908Rows(s); return;}
+    unsigned geni = 0;
+    PE_parse_boot_argn("sheng-touch-geni", &geni, sizeof geni);
+    if (geni == 1) setupTouchGeni(s);
+    if (!startS3908(s)) {
+        if (!s.useGeni) {s3908Rows(s); return;}
+        if (!s.geniRc) s.geniRc = -71;
+        touchGeniFallback(s);
+        if (!powerUp(s) || !startS3908(s)) {s3908Rows(s); return;}
+    }
     native_touch_stage_done = 3;
     s3908Rows(s);
     if (stage < 4) return;
@@ -844,7 +952,11 @@ static void s3908Loop(Session &s, unsigned stage) {
     unsigned pollOnly = 0;
     PE_parse_boot_argn("sheng-touch-poll", &pollOnly, sizeof pollOnly);
     const bool irqArmed = !pollOnly && armTouchIrq(s);
-    {unsigned us = 1; PE_parse_boot_argn("sheng-touch-us", &us, sizeof us); gI2cUs = us >= 1 && us <= 10 ? us : 1;}   // reports: the fast clock
+    if (!s.geniRc) {
+        unsigned us = 1;
+        PE_parse_boot_argn("sheng-touch-us", &us, sizeof us);
+        gI2cUs = us >= 1 && us <= 10 ? us : 1;
+    }
     uint32_t seen = gTouchIrqEvents, lastReport = touchMs();
     bool down = false;
     unsigned rowTick = 0, failures = 0;
@@ -877,6 +989,13 @@ static void s3908Loop(Session &s, unsigned stage) {
             if (rc == 0) {native_touch_s3910[2] = native_touch_s3910[2] + 1; continue;}
             native_touch_s3910[5] = static_cast<uint32_t>(rc);
             if (down) {releaseAll(); down = false;}
+            if (s.useGeni && (s.geniRc || rc == -104)) {
+                if (!s.geniRc) s.geniRc = rc;
+                touchGeniFallback(s);
+                if (!powerUp(s) || !startS3908(s)) {s3908Rows(s); return;}
+                s3908Rows(s);
+                break;
+            }
             if (rc == -104 && startS3908(s)) {native_touch_s3910[3] = native_touch_s3910[3] + 1; break;}
             native_touch_s3910[4] = native_touch_s3910[4] + 1;
             ++failures;
@@ -907,7 +1026,7 @@ static void touchThread(void *, wait_result_t) {
         if (!snapshot(*s)) break;
         native_touch_stage_done = 1;
         rows(*s);
-        if (gChip == 3908) {s3908Loop(*s, stage); break;}   // salami: bit-banged I2C, no QUP clocks or GENI
+        if (gChip == 3908) {s3908Loop(*s, stage); break;}   // salami: S3908 over I2C
         if (stage < 2) break;
         if (!enable(*s)) break;
         native_touch_stage_done = 2;

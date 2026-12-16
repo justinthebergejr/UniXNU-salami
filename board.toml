@@ -190,6 +190,11 @@ wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
+# App Store shim daemon(s) staged into the addon with an owner launchd job (docs/appstore-port.md, milestone 1). Currently a
+# placeholder that self-gates on sheng-store; milestone 2 replaces it with the real sapd/Mescal shim. Folded into the Wi-Fi launchd
+# cache merge, so it rides on wifi_launchd_cache.
+store_tool = "scripts/build-store-userspace.py"
+store_target = "arm64e-apple-ios27.0"
 # The audio server plug-in (hal/, scripts/build-sheng-audio-hal.py) in the addon, mounted over the HAL plug-in directory
 # (patches/xnu*/zzyd-sheng-audio-addon-mount.patch); BTAudioHALPlugin is carried along so Bluetooth audio stays listed.
 # OFF (2026-12-04): with this overlay, audiomxd's Bluetooth plug-in restarted its XPC listeners ~500 times a second ("listener failed
@@ -199,6 +204,13 @@ bluetooth_target = "ios27"
 # audio_tool = "scripts/build-sheng-audio-hal.py"
 # audio_target = "arm64e-apple-ios27.0"
 # audio_system_plugins = ["BTAudioHALPlugin.driver"]
+# Instead, a union shadow (scripts/build-btaudio-shadow.py) disables the stock BTAudioHALPlugin: the kernel unions
+# /private/var/ngpu/audio over /System/Library/Audio/Plug-Ins/HAL, so an upper BTAudioHALPlugin.driver/Info.plist with no
+# AudioServerPlugIn factory makes the audio server skip the plug-in. That stops audiomxd's endless "listener failed to activate"
+# loop (36% of all system log traffic, 2026-12-15 capture). No VirtualAudio, no executable, no carried system plug-in. The audio
+# mount is unconditional, so this is build-time (flip audio_tool off to revert); it cannot break boot (worst case the loop persists).
+audio_tool = "scripts/build-btaudio-shadow.py"
+audio_target = "ios27"
 # launchd loads spaceattributiond (Settings > iPhone Storage sizes) only where the device tree has /filesystems e-apfs. That property
 # also turns on Enhanced APFS in the APFS kext (new volume format, volume fixups at mount, metadata crypto), so the board does not
 # set it; the merged cache drops the requirement for this job instead (unixnu-patches/0004). Boot 9: "Service cannot be loaded on

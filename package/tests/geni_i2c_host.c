@@ -14,10 +14,12 @@ typedef struct {
     uint32_t status;                 /* M_IRQ status */
     int active, op, hold, length, address;
     uint32_t rx, rx_count;
+    uint32_t stream_fifo[16];
+    unsigned stream_fifo_at;
     int present, mute, cancel_ack, abort_ack;
     uint8_t slave[256], pointer;
     uint32_t wide[16], wide_pointer;   /* a device at 0x40 with 32-bit big-endian registers and values */
-    uint8_t tx[8]; int tx_bytes;
+    uint8_t tx[192]; int tx_bytes;
     unsigned accesses, commands, fifo_writes;
 } Engine;
 
@@ -27,7 +29,11 @@ static uint32_t eng_read(void *ctx, uint32_t r)
     e->accesses++;
     if (r == GENI_M_IRQ_STATUS) return e->status;
     if (r == GENI_RX_FIFO_STATUS) return e->rx_count;
-    if (r == GENI_RX_FIFO) {e->rx_count = 0; return e->rx;}
+    if (r == GENI_RX_FIFO) {
+        CHECK(e->rx_count);
+        --e->rx_count;
+        return e->address == 0x4b ? e->stream_fifo[e->stream_fifo_at++] : e->rx;
+    }
     CHECK(r < sizeof e->reg && !(r & 3));
     return e->reg[r / 4];
 }
@@ -39,21 +45,22 @@ static void eng_write(void *ctx, uint32_t r, uint32_t v)
     case GENI_M_IRQ_CLEAR: e->status &= ~v; return;
     case GENI_M_CMD0:
         e->commands++;
-        if (e->active) {e->status |= GENI_M_ILLEGAL_CMD | GENI_M_CMD_DONE; return;}
+        if (e->active) {e->status |= GENI_I2C_M_ILLEGAL_CMD | GENI_I2C_M_CMD_DONE; return;}
         e->op = (int)(v >> 27); e->address = (int)((v >> 9) & 0x7f); e->hold = (v & GENI_STOP_STRETCH) != 0; e->active = 1;
         if (e->op == GENI_OP_WRITE) {
             e->length = (int)e->reg[GENI_TX_LEN / 4];
             if (e->reg[GENI_TX_WATERMARK / 4] && !e->mute) e->status |= GENI_M_TX_WATERMARK;
         } else {
             const uint32_t n = e->reg[GENI_RX_LEN / 4];
+            if (e->address == 0x4b) {CHECK(e->op == GENI_OP_READ && n); return;}
             CHECK(e->op == GENI_OP_READ && (n == 1 || (e->address == 0x40 && n == 4)));
             if (e->mute) return;
-            if (!e->present) {e->status |= (1u << 10) | GENI_M_CMD_DONE; e->active = 0; return;}
+            if (!e->present) {e->status |= (1u << 10) | GENI_I2C_M_CMD_DONE; e->active = 0; return;}
             if (n == 4) {const uint32_t v = e->wide[e->wide_pointer % 16];
                 e->rx = (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);}
             else e->rx = e->slave[e->pointer++];
             e->rx_count = 1;
-            e->status |= GENI_M_CMD_DONE; e->active = 0;
+            e->status |= GENI_I2C_M_CMD_DONE; e->active = 0;
         }
         return;
     case GENI_TX_WATERMARK:
@@ -63,25 +70,27 @@ static void eng_write(void *ctx, uint32_t r, uint32_t v)
     case GENI_TX_FIFO:
         e->fifo_writes++;
         CHECK(e->active && e->op == GENI_OP_WRITE);
+        CHECK(e->length <= (int)sizeof e->tx);
         for (int i = 0; i < 4 && e->tx_bytes < e->length; ++i) e->tx[e->tx_bytes++] = (uint8_t)(v >> (8 * i));
         if (e->tx_bytes < e->length) return;
         e->tx_bytes = 0;
         e->active = 0;
-        if (!e->present) {e->status |= (1u << 10) | GENI_M_CMD_DONE; return;}
+        if (!e->present) {e->status |= (1u << 10) | GENI_I2C_M_CMD_DONE; return;}
+        if (e->address == 0x4b) {e->status |= GENI_I2C_M_CMD_DONE; return;}
         if (e->address == 0x40) {
             CHECK(e->length == 4 || e->length == 8);
             e->wide_pointer = (uint32_t)e->tx[0] << 24 | (uint32_t)e->tx[1] << 16 | (uint32_t)e->tx[2] << 8 | e->tx[3];
             if (e->length == 8) e->wide[e->wide_pointer % 16] = (uint32_t)e->tx[4] << 24 | (uint32_t)e->tx[5] << 16 | (uint32_t)e->tx[6] << 8 | e->tx[7];
-            e->status |= GENI_M_CMD_DONE;
+            e->status |= GENI_I2C_M_CMD_DONE;
             return;
         }
         e->pointer = (uint8_t)v;
         if (e->length == 2) e->slave[e->pointer] = (uint8_t)(v >> 8);
-        e->status |= GENI_M_CMD_DONE;
+        e->status |= GENI_I2C_M_CMD_DONE;
         return;
     case GENI_M_CMD_CTRL:
-        if (v & GENI_CMD_CTRL_CANCEL && e->cancel_ack) {e->active = 0; e->status |= GENI_M_CMD_CANCEL;}
-        if (v & GENI_CMD_CTRL_ABORT && e->abort_ack) {e->active = 0; e->status |= GENI_M_CMD_ABORT;}
+        if (v & GENI_CMD_CTRL_CANCEL && e->cancel_ack) {e->active = 0; e->status |= GENI_I2C_M_CMD_CANCEL;}
+        if (v & GENI_CMD_CTRL_ABORT && e->abort_ack) {e->active = 0; e->status |= GENI_I2C_M_CMD_ABORT;}
         return;
     default:
         CHECK(r < sizeof e->reg && !(r & 3));
@@ -128,7 +137,7 @@ int main(void)
     CHECK(e.reg[GENI_DMA_MODE / 4] == 1);   /* nothing was changed */
 
     boot_state(&e);
-    e.reg[GENI_M_IRQ_EN / 4] = 1u << 26; e.status = GENI_M_CMD_DONE;  /* left over from the boot loader */
+    e.reg[GENI_M_IRQ_EN / 4] = 1u << 26; e.status = GENI_I2C_M_CMD_DONE;  /* left over from the boot loader */
     CHECK(geni_i2c_prepare(&g, &io, 0x11, &config) == 0 && config == (3u << 24 | 0x41));
     CHECK(e.reg[GENI_DMA_MODE / 4] == 0 && e.reg[GENI_TX_PACK0 / 4] == 0x7f8fe && e.reg[GENI_RX_PACK1 / 4] == 0xffefe && e.status == 0);
     /* Exactly the wanted bits: a stale RX watermark enable would hold the level interrupt up. */
@@ -162,7 +171,7 @@ int main(void)
     /* Done before the data went in is a protocol error. */
     CHECK(geni_i2c_start_write(&g, 0x06, 0x13) == 0);
     e.status = 0; e.active = 0;
-    CHECK(geni_i2c_event(&g, GENI_M_CMD_DONE) == GeniFailed && g.error == GeniErrState);
+    CHECK(geni_i2c_event(&g, GENI_I2C_M_CMD_DONE) == GeniFailed && g.error == GeniErrState);
 
     /* No slave: the NACK ends the write and the read with a bus error. */
     e.present = 0;
@@ -173,11 +182,11 @@ int main(void)
     CHECK(geni_i2c_start_read(&g, 0x04) == 0 && geni_i2c_poll(&g) == GeniPending && geni_i2c_poll(&g) == GeniPending);
     CHECK(g.phase == GeniReadDone);
     e.status = 0; e.rx_count = 0;
-    CHECK(geni_i2c_event(&g, GENI_M_CMD_DONE) == GeniFailed && g.error == GeniErrNoData);
+    CHECK(geni_i2c_event(&g, GENI_I2C_M_CMD_DONE) == GeniFailed && g.error == GeniErrNoData);
 
     /* Events while idle are counted and ignored. */
     const uint32_t stray = g.stray;
-    CHECK(geni_i2c_event(&g, GENI_M_CMD_DONE) == GeniPending && g.stray == stray + 1);
+    CHECK(geni_i2c_event(&g, GENI_I2C_M_CMD_DONE) == GeniPending && g.stray == stray + 1);
     CHECK(geni_i2c_timeout(&g) == GeniPending && !geni_i2c_busy(&g));
 
     /* A silent engine: the timeout cancels; the cancel is acknowledged. */
@@ -213,6 +222,51 @@ int main(void)
     CHECK(geni_i2c_start_write_bytes(&w, put, 8) == 0 && e.length == 8 && run(&w, NULL) == GeniDone && e.wide[12] == 0x12345678);
     CHECK(geni_i2c_start_read_bytes(&w, at, 4, 4) == 0 && e.hold && e.length == 4 && run(&w, NULL) == GeniDone);
     CHECK(w.rx == 0x78563412u && w.data == 0x12);   /* first byte (the most significant) in bits 7:0 */
+
+    boot_state(&e);
+    CHECK(geni_i2c_prepare_stream(&g, &io, 0x4b, NULL) == -1);
+    e.reg[GENI_HW_PARAM_1 / 4] = 16u << 16;
+    e.reg[GENI_SE_IRQ_EN / 4] = GENI_SE_M_IRQ_EN | 1;
+    CHECK(geni_i2c_prepare_stream(&g, &io, 0x4b, NULL) == 0);
+    CHECK(e.reg[GENI_SE_IRQ_EN / 4] == 1 && e.reg[GENI_RX_RFR_WATERMARK / 4] == 16);
+    CHECK(geni_i2c_start_read(&g, 0) == -1);
+    CHECK(geni_i2c_start_stream_read(&g, NULL, 10) == -1);
+    CHECK(geni_i2c_start_stream_read(&g, e.slave, 0) == -1);
+    uint8_t packet[131];
+    for (unsigned i = 0; i < sizeof packet; ++i) packet[i] = (uint8_t)(3 * i);
+    CHECK(geni_i2c_start_stream_write(&g, packet, sizeof packet) == 0 && !e.hold);
+    CHECK(geni_i2c_start_stream_read(&g, e.slave, 64) == -1);
+    e.reg[GENI_TX_FIFO_STATUS / 4] = 3;
+    CHECK(geni_i2c_poll(&g) == GeniPending && !e.fifo_writes);
+    e.reg[GENI_TX_FIFO_STATUS / 4] = 0;
+    for (unsigned sent = 0; sent < sizeof packet; sent += 8) {
+        e.status |= GENI_M_TX_WATERMARK;
+        CHECK(geni_i2c_poll(&g) == GeniPending);
+    }
+    CHECK(geni_i2c_poll(&g) == GeniDone && !memcmp(e.tx, packet, sizeof packet));
+    CHECK(e.fifo_writes == 33 && !e.reg[GENI_TX_WATERMARK / 4]);
+
+    memset(e.slave, 0xff, sizeof e.slave);
+    CHECK(geni_i2c_start_stream_read(&g, e.slave, 63) == 0 && !e.hold && e.address == 0x4b);
+    for (unsigned i = 0; i < 16; ++i) {
+        e.stream_fifo[i] = i * 0x04040404u + 0x03020100u;
+    }
+    e.rx_count = 12;
+    e.status = GENI_M_RX_WATERMARK;
+    CHECK(geni_i2c_poll(&g) == GeniPending && !e.rx_count && e.slave[47] == 47 && e.slave[48] == 0xff);
+    e.rx_count = 4;
+    e.status = GENI_M_RX_LAST | GENI_I2C_M_CMD_DONE;
+    e.active = 0;
+    CHECK(geni_i2c_poll(&g) == GeniDone && !e.rx_count && e.slave[63] == 0xff);
+    for (unsigned i = 0; i < 63; ++i) CHECK(e.slave[i] == i);
+
+    CHECK(geni_i2c_start_stream_read(&g, e.slave, 64) == 0);
+    e.status = GENI_I2C_M_CMD_DONE;
+    e.active = 0;
+    CHECK(geni_i2c_poll(&g) == GeniFailed && g.error == GeniErrNoData);
+    CHECK(geni_i2c_start_stream_read(&g, e.slave, 64) == 0);
+    CHECK(geni_i2c_timeout(&g) == GeniPending);
+    CHECK(geni_i2c_poll(&g) == GeniFailed && g.error == GeniErrTimeout && !g.stream_rx && !geni_i2c_busy(&g));
     printf("PASS GENI I2C: %u checks\n", checks);
     return 0;
 }

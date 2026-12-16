@@ -1,0 +1,23 @@
+--- a/NativeBridgeMetalFrontend.mm	2026-12-15 20:01:44
++++ b/NativeBridgeMetalFrontend.mm	2026-12-15 20:01:44
+@@ -1856,8 +1856,18 @@
+ // commands stay committed but unscheduled. PosterBoard is the manager, not a renderer.
+ static bool freezeWallpaperOn() {
+  static const bool enabled=[] {
+-  const char *value=getenv("NATIVE_METAL_FREEZE_WALLPAPER"),*name=getprogname();
+-  return value && !strcmp(value,"1") && name && strstr(name,"Poster") && strcmp(name,"PosterBoard");
++  const char *name=getprogname();
++  // Only ever a poster-rendering extension (MercuryPosterExtension), never PosterBoard itself.
++  if(!name || !strstr(name,"Poster") || !strcmp(name,"PosterBoard")) return false;
++  // Explicit override for the host freeze test and for debugging (NATIVE_METAL_FREEZE_WALLPAPER=0/1).
++  if(const char *value=getenv("NATIVE_METAL_FREEZE_WALLPAPER")) return !strcmp(value,"1");
++  // salami default: freeze on. The default HEIC wallpaper has no hardware HEVC decoder on this board, so PosterBoard
++  // keeps spawning poster renderers that draw continuously and balloon memory (every jetsam event on hardware is
++  // MercuryPosterExtension, 2026-12-15 crash reports). Freezing parks each renderer after its first frame, so the
++  // wallpaper is static and its memory stays bounded. sheng-no-freeze-wallpaper on the boot line opts back out.
++  char bootargs[4096]={0}; size_t length=sizeof(bootargs)-1;
++  if(sysctlbyname("kern.bootargs",bootargs,&length,nullptr,0)==0 && strstr(bootargs,"sheng-no-freeze-wallpaper")) return false;
++  return true;
+  }();
+  return enabled;
+ }

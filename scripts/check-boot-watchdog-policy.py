@@ -30,10 +30,10 @@ struct open_args {user_addr_t path;int flags,mode;};
 struct write_args {int fd;user_addr_t cbuf;size_t nbyte;};
 struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
-static char jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
+static char input_jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
 static unsigned char written_data[3072];static size_t written_size;
-static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];
-static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
+static int setup_arg,reset_arg,lite_arg,store_arg,unlink_error,unlinks;static char unlinked[2][128];
+static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"data-reset"))return 0;if(!strcmp(key,"sheng-store")){assert(n==4);memcpy(out,&store_arg,4);return store_arg!=0;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,input_jobs,200);return input_jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
 static int copyin(uintptr_t s,void *d,size_t n){++calls;memcpy(d,(void *)s,n);return 0;}
 static int k_unlink(proc_t p,struct unlink_args *a,int32_t *r){(void)p;(void)r;++calls;assert(unlinks<2);strcpy(unlinked[unlinks++],(char*)a->path);return unlink_error;}
@@ -48,14 +48,14 @@ static int sys_close(proc_t p,struct close_args *a,int32_t *r){(void)p;(void)r;+
 '''
 main=r'''
 static unsigned char scratch[4096];
-static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=unlink_error=unlinks=0;}
+static void reset(void){enabled=1;memset(input_jobs,0,sizeof(input_jobs));calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=store_arg=unlink_error=unlinks=0;}
 static int run(void){return sheng_boot_watchdog_policy(NULL,(uintptr_t)scratch);}
 int main(void){
  reset();enabled=0;assert(!run()&&!calls);
- reset();enabled=0;strcpy(jobs,"com.apple.identityservicesd,com.apple.locationd");assert(!run()&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/><key>com.apple.locationd</key><true/>")&&!strstr((char*)written_data,"watchdogd"));
- reset();strcpy(jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.locationd"));
- reset();strcpy(jobs,"bad<label");assert(run()==EINVAL&&!opens);
- reset();memset(jobs,'a',199);assert(!run()&&written_size<sizeof(written_data));
+ reset();enabled=0;strcpy(input_jobs,"com.apple.identityservicesd,com.apple.locationd");assert(!run()&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/><key>com.apple.locationd</key><true/>")&&!strstr((char*)written_data,"watchdogd"));
+ reset();strcpy(input_jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.locationd"));
+ reset();strcpy(input_jobs,"bad<label");assert(run()==EINVAL&&!opens);
+ reset();memset(input_jobs,'a',199);assert(!run()&&written_size<sizeof(written_data));
  reset();memset(scratch+0x400,0x5a,0x400);assert(!run()&&!sheng_watchdog_policy_status&&opens==2&&closes==2&&written_size==strlen(policy)&&!memcmp(written_data,policy,written_size));
  for(unsigned i=0x400;i<0x800;++i)assert(scratch[i]==0x5a);
  reset();md_error=EEXIST;assert(!run()&&closes==2);
@@ -68,15 +68,24 @@ int main(void){
  reset();marker_exists=1;assert(!run()&&opens==2&&closes==1);
  /* sheng-lite=1 adds the built-in jobs, with or without other options. */
  reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
- reset();lite_arg=1;strcpy(jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
+ reset();lite_arg=1;strcpy(input_jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
  /* Compare the complete sch3 and sch4 policy bytes, including the default camera job. */
- reset();lite_arg=1;strcpy(jobs,"com.apple.cameracaptured");assert(!run());
+ reset();lite_arg=1;strcpy(input_jobs,"com.apple.cameracaptured");assert(!run());
  char baseline[sizeof(written_data)];memcpy(baseline,written_data,written_size);baseline[written_size]=0;
- reset();lite_arg=2;strcpy(jobs,"com.apple.cameracaptured");assert(!run());
+ reset();lite_arg=2;strcpy(input_jobs,"com.apple.cameracaptured");assert(!run());
  const char *extra="<key>com.apple.iconservices.iconservicesagent</key><true/>";
  char *key=strstr((char*)written_data,extra);assert(key);
  memmove(key,key+strlen(extra),strlen(key+strlen(extra))+1);
  assert(!strcmp(baseline,(char*)written_data) && !strstr(baseline,extra));
+ const char *h2="<key>com.apple.fairplayd.H2</key><true/>";
+ const char *adid="<key>com.apple.adid</key><true/>";
+ assert(strstr(baseline,h2)&&strstr(baseline,adid));
+ reset();lite_arg=1;store_arg=1;assert(!run());
+ assert(!strstr((char*)written_data,h2)&&!strstr((char*)written_data,adid));
+ assert(strstr((char*)written_data,"com.apple.fairplayd.A2")&&strstr((char*)written_data,"com.apple.photoanalysisd"));
+ reset();lite_arg=1;store_arg=1;strcpy(input_jobs,"com.apple.fairplayd.H2");assert(!run());
+ assert(strstr((char*)written_data,h2)&&!strstr((char*)written_data,adid));
+ reset();lite_arg=1;store_arg=2;assert(!run()&&strstr((char*)written_data,h2)&&strstr((char*)written_data,adid));
  reset();enabled=0;lite_arg=3;assert(!run()&&!opens);
  /* sheng-setup=1 removes Setup's completion flags (both files) before the policy, and works without any other option. */
  reset();enabled=0;setup_arg=1;assert(!run()&&unlinks==2&&!strcmp(unlinked[0],"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist")&&!strcmp(unlinked[1],"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist")&&!opens);

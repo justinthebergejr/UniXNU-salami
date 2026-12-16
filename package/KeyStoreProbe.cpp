@@ -138,6 +138,8 @@ __attribute__((noinline)) void native_keystore_checkpoint(void) {
     __asm__ volatile("" ::: "memory");
 }
 void native_keystore_probe(void) {
+    // platform-name (MobileGestalt's HardwarePlatform, "t8140") is set in the profile's [adt].root.string, not here: a runtime
+    // setProperty races AMS, which cached it empty at boot and still logged "Missing a hardware platform" (2026-12-15).
     native_keyevents_probe();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("offline-keystore", &enabled, sizeof(enabled)) || enabled != 1 ||

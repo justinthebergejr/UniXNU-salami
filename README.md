@@ -39,9 +39,10 @@ battery shows its level, the Mac pairs over USB, and Data persists across boots.
 - **Built-in boot arguments.** The boot line has a 1000-byte limit and is full. Board-wide switches live in
   `PE_builtin_boot_args` (`package/BootWatchdogPolicy.c`): `appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4
   sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 ...`. An argument on the boot line wins, so `name=0` there turns one off.
-- **Boot menu switches.** `tools/deploy.sh` runs `tools/salami-menu.py`, which adds entries that boot the same image with a feature
-  off: *no AppSync (brightness)*, *no brightness driver*, *safe*. A stacked build that misbehaves is narrowed down on the phone
-  without a rebuild.
+- **Boot menu switches.** `tools/deploy.sh` runs `tools/salami-menu.py`, which adds diagnostic entries for the same image.
+  *GENI touch test* sets `sheng-touch-geni=1` to try QUP1 SE4 FIFO I²C with GPIO fallback. *RTC and haptics probe* sets
+  `sheng-salami-pmic=1` to log the PMK8550 hardware counter and PM8550B peripheral IDs through the SPMI observer.
+  *App Store service test* sets `sheng-store=1` to start the stock `fairplayd.H2` and `adid` jobs.
 - **AppSync** (UniXNU `scripts/appsync`) is on for its `BacklightMode.m`: with `vmm-present`, CoreBrightness otherwise selects
   VMBLControl and drops every brightness request. It is pinned to the iPadOS binaries; `UNIXNU_APPSYNC_LEARN=1`
   (`unixnu-patches/0005`, set by `tools/build-local.sh`) takes the iPhone17,2 ones of the same build and prints their hashes.
@@ -71,6 +72,9 @@ battery shows its level, the Mac pairs over USB, and Data persists across boots.
 | Audio | WCD938x codec; two NXP TFA9873 amps at 0x34 (reset gpio50) and 0x35 (reset gpio173) on QUP1 SE6 (0xa98000, gpio48/49), ldob15 1.8 V; secondary MI2S on gpio121-124, SD1 to the amps |
 | Firmware partition | `modem_a`: FAT16 that claims 320 MiB inside a 300 MiB partition (`package/FatVolume.c` accepts it) |
 | iOS partition | `unixnu` = sda15, LBA 52943616..61332223 (32 GiB, 4 KiB blocks); `userdata` = sda14, 185.8 GiB |
+
+Run `tools/salami-collect.sh` on Android to record the installed panel and touch selection. The OnePlus 11 has multiple panel variants.
+The collector also records Android's wall-clock epoch alongside the RTC name and epoch when Android exposes them.
 
 ## What you need
 
@@ -203,6 +207,9 @@ Never run the `fastboot flash userdata …` line that `unixnu build userdata` pr
 
 ## Diagnostics
 
+The [CoreFP Darwin probe](tools/corefp-darwin/README.md) builds an iOS test app from a local Apple Music ARM64 split APK.
+It checks Mach-O loading and the Android library's JNI entry point in the app process.
+
 **Kernel log**, kept in the last 8192 blocks of `unixnu`. From recovery:
 
 ```sh
@@ -210,8 +217,9 @@ tools/rec.sh && adb exec-out "dd if=/dev/block/sda15 bs=4096 skip=8380416 count=
 python3 scripts/read-sheng-log.py --decode out/salami/logs/log.bin --out out/salami/logs
 ```
 
-Rows by group: `log-sys` (USB, Bluetooth, storage), `log-power` (`[battery]`, `[charger]`, CPU and GPU governors), `log-wifi`,
-`log-audio` (`[adsp]`), `log-input` (touch), `log-display`, `log-gpu`. `L` is the brightness service, `[aston] panel` the DSI path.
+Rows by group include `log-sys` (USB, Bluetooth, storage), `log-power` (`[battery]`, `[charger]`, `[rtc]`, `[haptics]`, CPU and GPU
+governors), `log-wifi`, `log-audio` (`[adsp]`), `log-input` (touch), `log-display` and `log-gpu`. The `TCH bus=` row records the selected
+touch transport and the GENI setup or transfer error if the driver fell back to GPIO.
 
 **iOS system log** over USB (pair once with `idevicepair pair` and tap Trust; needs `sheng-aks-sls=3`, which is built in):
 
@@ -239,9 +247,9 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 | 3 | Keyboard before Wi-Fi | Every on-screen keyboard re-lays itself out every ~6 ms while dictation's network check answers no (syslog: `_AFDictationLanguageForKeyboardLanguageAndConfiguration` thousands of times a minute). Fixed by #1 in practice; otherwise turn dictation off underneath |
 | 4 | Corner radius | The profile's 62 points (16 Pro Max) leave the wallpaper showing in the corners during app launch zooms; `board.toml` sets 36 as a first estimate, to tune by eye |
 | 5 | More RAM | 6 GiB now. Next: find where 8 GiB breaks (7, 7.5 ...), then port the macOS path that adopts free memory outside the window (12 GiB or more) |
-| 6 | Smoothness | About 17 frames a second under a finger in the diag capture, though that window was mostly the keyboard loop. Touch still costs most of a core (bit-banged I2C); the GENI I2C core needs multi-byte FIFO reads to take over |
-| 7 | Real-time clock | Each boot starts at a fixed date until the network sets it. Read the PMK8550 RTC over SPMI |
-| 8 | Haptics / vibration | The motor is driven by the PMIC's haptics block (`pm8550b_haptics`; Linux `qcom,hv-haptics`). No reference board has this yet |
+| 6 | Smoothness | About 17 frames a second under a finger in the diag capture, which included the keyboard loop. Compare GENI and GPIO using the same scroll, measuring touch-thread CPU time, report failures and frame timing. The GENI test requires I²C firmware and FIFO support on SE4 |
+| 7 | Real-time clock | Each boot starts at a fixed date until the network sets it. Compare the read-only PMK8550 counter with stock Android across a cold boot to establish the epoch before using it as XNU wall time |
+| 8 | Haptics / vibration | Compare the probe's PM8550B peripheral IDs with stock and confirm the active unit's voltage, LRA period and calibration before adding playback |
 | 9 | Shutdown panic | Since Wi-Fi/Bluetooth: `initproc exited -- exit reason namespace 2 subcode 0xa` (launchd SIGBUS). Suspect: the merged launchd job cache (`wifi_launchd_cache`) lives in the addon, which is gone by then |
 | 10 | AppSync pins | Learn mode accepts whatever the OS image holds; pin the printed iPhone17,2 hashes |
 | 11 | Files app | Crashes with SIGSEGV on open |

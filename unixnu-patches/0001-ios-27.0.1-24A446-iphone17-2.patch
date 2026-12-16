@@ -174,6 +174,11 @@ index 0000000..99cedde
 +"target-type" = "D94"
 +"target-sub-type" = "D94AP"
 +"compatible" = "D94AP"
++# iBoot fills platform-name on a real phone (the SoC, t8140 for the A18 Pro); the stock D94AP tree leaves it empty. IOPlatformExpertDevice
++# copies it at creation and MobileGestalt answers HardwarePlatform from it, so it must be here before the kernel builds the expert, not set
++# at runtime (a runtime setProperty races: AMS in appstored/jetpackassetd/AppStore cached it empty at boot and still logged "Missing a
++# hardware platform", 2026-12-15). AppleMediaServices, CoreVideo and the store user agent read it; empty, the App Store cannot connect.
++"platform-name" = "t8140"
 +
 +
 +["adt"."chosen"]

@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include "../BootResetCore.h"
 
 static volatile uint32_t core[0x3000 / 4], cnfg[0x4000 / 4];
@@ -42,12 +41,20 @@ static void *device(void *arg) {
       serve(&obs[(0x20 * apid) / 4], 0, apid);
       serve(&chn[(0x1000 * apid) / 4], 1, apid);
     }
-    usleep(50);
   }
   return NULL;
 }
 // A new command: the host (BootResetCore.h) only writes CMD; the model re-arms a channel when it sees CMD change after a done status.
-static void rearm(void) {for (int apid = 0; apid < 64; ++apid) {obs[(0x20 * apid) / 4 + 2] = 0; chn[(0x1000 * apid) / 4 + 2] = 0;}}
+static void rearm(void) {
+  for (int apid = 0; apid < 64; ++apid) {
+    volatile uint32_t *observer = obs + (0x20 * apid) / 4;
+    volatile uint32_t *writer = chn + (0x1000 * apid) / 4;
+    observer[BR_CMD / 4] = 0;
+    writer[BR_CMD / 4] = 0;
+    observer[BR_STATUS / 4] = 0;
+    writer[BR_STATUS / 4] = 0;
+  }
+}
 
 static void setup(uint32_t version, int apids) {
   memset((void *)core, 0, sizeof core); memset((void *)cnfg, 0, sizeof cnfg); memset((void *)obs, 0, sizeof obs); memset((void *)chn, 0, sizeof chn);
@@ -99,6 +106,15 @@ int main(void) {
   stop = 1; pthread_join(t, NULL);
   // No device at all: the poll limit ends the wait.
   setup(0x70000000u, 40); assert(br_find(&a, &f) == 0); assert(br_read8(obs, &a, f.apid, BR_REBOOT_CELL, &v) == 1);
-  printf("PASS: arbiter v7 APID lookup (decoys, other EE, refused versions), cell read, masked write, denied and failed transactions, timeout\n");
+  // A stable RTC sample in the observer registers, independent of the test thread's scheduling.
+  volatile uint32_t *rtc = obs + BR_OBS_APID_STRIDE * (unsigned)f.apid / 4;
+  uint32_t seconds = 0;
+  rtc[BR_STATUS / 4] = BR_STATUS_DONE;
+  rtc[BR_RDATA0 / 4] = 0x3412bb03u;
+  assert(br_read_word(obs, &a, f.apid, 0x48, 4, &seconds) == 0 && seconds == 0x3412bb03u);
+  assert(rtc[BR_CMD / 4] == br_cmd(BR_OP_EXT_READL, 0x48, 3));
+  assert(br_read_rtc(obs, &a, f.apid, &seconds) == 0 && seconds == 0x3412bb03u);
+  assert(rtc[BR_CMD / 4] == br_cmd(BR_OP_EXT_READL, 0x48, 0));
+  printf("PASS: arbiter v7 APID lookup, cell read, masked write, denied and failed transactions, timeout and RTC reads\n");
   return 0;
 }

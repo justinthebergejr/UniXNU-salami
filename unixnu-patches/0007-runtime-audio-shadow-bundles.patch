@@ -1,0 +1,18 @@
+--- a/scripts/build-boot-runtime.py	2026-12-15 16:35:22
++++ b/scripts/build-boot-runtime.py	2026-12-15 16:35:22
+@@ -282,9 +282,12 @@
+                         combined = work / 'combined.bin'
+                         # macOS: the audio server's own driver directory on Data (Library/ files of the addon).
+                         prefix = ('Library/Audio/Plug-Ins/HAL' if request['target'] == 'macos27' else 'audio')
+-                        bundles = [f'{prefix}/ShengAudio.driver', audio / 'ShengAudio.driver']
+-                        # The overlay hides the system's plug-in directory from the audio server's listing,
+-                        # so a system plug-in the board needs is listed by carrying its unchanged bundle.
++                        # Stage every .driver the audio tool emits (ShengAudio.driver, and a board may add union shadows of stock
++                        # plug-ins such as BTAudioHALPlugin.driver); the mount unions them next to the system's directory.
++                        bundles = []
++                        for bundle_dir in sorted(audio.glob('*.driver')):
++                            bundles += [f'{prefix}/{bundle_dir.name}', bundle_dir]
++                        # A system plug-in the board needs listed alongside is carried by its unchanged bundle.
+                         for name in request.get('audio_system_plugins', []):
+                             bundles += [f'audio/{name}', Path(mount) / 'System/Library/Audio/Plug-Ins/HAL' / name]
+                         script('addon-add-dir.py', candidate, combined, *bundles)

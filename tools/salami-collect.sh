@@ -41,14 +41,23 @@ for f in /proc/devinfo/lcd /proc/devinfo/tp /proc/touchpanel/tp_fw_version; do
 done
 cmd=$(sh_ cat /proc/cmdline)
 [ -z "$cmd" ] && cmd=$(sh_ su -c cat /proc/cmdline)
+chosen=$(sh_ cat /proc/device-tree/chosen/bootargs | tr -d '\000')
+[ -z "$chosen" ] && chosen=$(sh_ su -c "cat /proc/device-tree/chosen/bootargs" | tr -d '\000')
 if [ -n "$cmd" ]; then
   echo "$cmd" > "$OUT/cmdline.txt"
-  say "panel        $(echo "$cmd" | tr ' ' '\n' | grep '^msm_drm.dsi_display0=' | cut -d= -f2-)"
-  say "touch        $(echo "$cmd" | tr ' ' '\n' | grep '^oplus_bsp_tp_custom.dsi_display0=' | awk -F: '{print $NF}')"
   say "ddr_info     $(echo "$cmd" | tr ' ' '\n' | grep '^device_info.ddr_info=' | cut -d= -f2-)"
-else
-  say "panel        (cmdline not readable without root; /proc/devinfo above may still name it)"
 fi
+[ -n "$chosen" ] && printf '%s\n' "$chosen" > "$OUT/chosen-bootargs.txt"
+# Android's exported command line can omit the display choice. Check the live DT's chosen node next.
+panel=$(printf '%s\n%s\n' "$cmd" "$chosen" | tr ' ' '\n' | awk -F= '/^msm_drm.dsi_display0=/{print $2; exit}')
+touch=$(printf '%s\n%s\n' "$cmd" "$chosen" | tr ' ' '\n' | awk -F: '/^oplus_bsp_tp_custom.dsi_display0=/{print $NF; exit}')
+say "panel        ${panel:-unknown (see /proc/devinfo above)}"
+say "touch        ${touch:-unknown (see /proc/devinfo above)}"
+
+wall=$(sh_ date +%s)
+rtc_name=$(sh_ cat /sys/class/rtc/rtc0/name)
+rtc_epoch=$(sh_ cat /sys/class/rtc/rtc0/since_epoch)
+say "clock        wall_epoch=${wall:-unknown} rtc0=${rtc_name:-unknown} rtc_epoch=${rtc_epoch:-unavailable}"
 
 # 4. Partitions (names and sizes need no root; start sectors need root).
 sh_ cat /proc/partitions > "$OUT/partitions.txt"
