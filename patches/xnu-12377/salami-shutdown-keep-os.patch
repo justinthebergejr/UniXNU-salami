@@ -1,0 +1,33 @@
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4274,6 +4274,16 @@
+ 	int     u_only_non_system;
+ };
+ 
++/* sheng-keep-os=0: unmount it as before. */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++static int
++salami_shutdown_keep_os(void)
++{
++	uint32_t keep = 1;
++	PE_parse_boot_argn("sheng-keep-os", &keep, sizeof keep);
++	return keep != 0;
++}
++
+ static int
+ unmount_callback(mount_t mp, void *arg)
+ {
+@@ -4289,6 +4299,13 @@
+ 	if (uip->u_only_non_system
+ 	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
++		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
++	} else if (uip->u_only_non_system && (mp->mnt_flag & MNT_RDONLY) && !strcmp(mntname, "/") && salami_shutdown_keep_os()) {
++		/*
++		 * salami: the SystemOS volume over the root holds the shared cache launchd still runs from. Without it launchd's next
++		 * instruction fault ends in SIGBUS, and the kernel panics ("initproc exited") before the reboot or power-off.
++		 */
++		printf("unmount(%d) %s kept (SystemOS)\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else if (!uip->u_only_non_system && (mp->mnt_flag & MNT_RDONLY)) {
+ 		/*

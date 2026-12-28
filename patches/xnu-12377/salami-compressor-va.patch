@@ -1,0 +1,25 @@
+salami: 12 GiB of RAM. This kernel has one usable hole in kernel_map, from the end of the physical map to -16 GiB, and it must hold the 24 GiB
+zone map, the 1 GiB kmem_io range, IOKit's pageable maps, the compressor and the kmem pointer and data ranges. Every GiB of RAM takes
+2 GiB there: one for the physical map, which moves the start of the hole up, and one for the compressor, whose pool is max_mem. At 12 GiB nothing was
+left and kmem_range_init panicked ("failing for claim kmem_ptr_range_0", photo of 2026-12-28). Above 8 GiB the pool now takes 16 GiB minus
+max_mem (4 GiB of compressed data at 12 GiB, at least 2), which leaves the kmem ranges what they have at 8 GiB. The limit on
+uncompressed pages held stays max_mem. At 8 GiB and below nothing changes.
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -864,6 +864,15 @@
+ 
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
++#if !defined(ARM_LARGE_MEMORY)
++		if (max_mem > (8ULL << 30)) {
++			const uint64_t left = max_mem < (14ULL << 30) ? (16ULL << 30) - max_mem : (2ULL << 30);
++
++			compressor_pool_size = left;
++			printf("salami compressor: pool %llu MiB for %llu MiB of RAM\n",
++			    (unsigned long long)(left >> 20), (unsigned long long)(max_mem >> 20));
++		}
++#endif /* !defined(ARM_LARGE_MEMORY) */
+ 	}
+ 
+ #if XNU_TARGET_OS_WATCH

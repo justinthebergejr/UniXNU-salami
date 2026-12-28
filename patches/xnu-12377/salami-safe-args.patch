@@ -1,0 +1,41 @@
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 36275ba..5b15955 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -197,6 +197,20 @@ gotit:
+  */
+ __attribute__((weak)) char PE_builtin_boot_args[] = "";
+ 
++/*
++ * salami: salami-safe=1 on the command line looks here before PE_builtin_boot_args, so the fallback menu entry turns every newer
++ * feature off without a line longer than the 1000 bytes that boot.
++ */
++__attribute__((weak)) char PE_safe_boot_args[] = "";
++
++static boolean_t
++PE_parse_safe_boot_argn(const char *arg_string, void *arg_ptr, int max_len, boolean_t force_string)
++{
++	int safe = 0;
++	return PE_parse_boot_argn_internal(PE_boot_args(), "salami-safe", &safe, sizeof(safe), FALSE) && safe == 1 &&
++	       PE_parse_boot_argn_internal(PE_safe_boot_args, arg_string, arg_ptr, max_len, force_string);
++}
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+@@ -204,6 +218,7 @@ PE_parse_boot_argn(
+ 	int                     max_len)
+ {
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_safe_boot_argn(arg_string, arg_ptr, max_len, FALSE) ||
+ 	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+@@ -225,6 +240,7 @@ PE_parse_boot_arg_str(
+ 	int                     strlen)
+ {
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_safe_boot_argn(arg_string, arg_ptr, strlen, TRUE) ||
+ 	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 

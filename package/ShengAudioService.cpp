@@ -124,6 +124,20 @@ public:
 };
 OSDefineMetaClassAndStructors(ShengAudioUserClient, IOUserClient)
 
+// The haptic server in audiomxd waits for a service of this class name, which the iPhone's haptics driver publishes when its firmware is
+// up. It carries nothing. Only for sheng-audio-hal=2, where the plug-in offers the "Actuator" device the server then opens.
+// The class itself is NativeIOA2Audio's (the kernel can hold one class of a name).
+extern "C" int native_ioa2_publish_ahs_ready(void);
+
+static void publishHapticsReady(void) {
+    IOBufferMemoryDescriptor *control = sheng_audio_memory(ShengAudioMemoryControl);
+    if (!control) return;
+    const uint32_t mode = static_cast<const ShengAudioControl *>(control->getBytesNoCopy())->hal_mode;
+    control->release();
+    if (mode != ShengAudioHalIPhone) return;
+    native_ioa2_publish_ahs_ready();
+}
+
 // Called by AudioProbe.cpp once the speaker path is ready and this file's classes are registered.
 extern "C" void sheng_audio_service_start(void) {
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
@@ -139,5 +153,6 @@ extern "C" void sheng_audio_service_start(void) {
         return;
     }
     native_audio_service[0] = 1;
+    publishHapticsReady();
     audio->release();   // the platform's attachment keeps it
 }

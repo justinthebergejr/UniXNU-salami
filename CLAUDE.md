@@ -21,14 +21,17 @@ Status, "What runs where" and "Known issues" tables are the current state. @AGEN
 - Edits to UniXNU go into the UniXNU-ci worktree directly AND as a patch in `unixnu-patches/` (top level, or `<Component>/` for a
   submodule). Edits to driver checkouts (`drivers/QcomDwc3` etc., gitignored) go in `drivers/patches/<Checkout>/`.
 
+- iCloud can offload big files here (`ls -lO` shows `dataless`): the IPSW extraction then hangs a build until it is downloaded again. The clean
+  workspace is `~/salami-build/src`.
+
 ## Cycle
 
 ```
 tools/rec.sh
 tools/deploy.sh
 ```
-build -> boot menu variants -> pack root image -> write `unixnu` (sda15) from recovery -> verify -> `fastboot boot ../ios.img`.
-`--no-build` repacks and writes the current payload. `--full` also writes the OS/SystemOS windows (needed when they change). `ASTON_WIFI=0` builds without the Wi-Fi stack.
+build -> boot menu variants -> pack root image -> write `unixnu` (sda15) from recovery -> verify -> `fastboot boot ../ios-12g.img` (`SALAMI_BOOT_IMG`).
+`--no-build` repacks and writes the current payload; iOS gets 12 GiB, less if no block is free (`--mem 8` for 8). `--full` also writes the OS/SystemOS windows (needed when they change). `ASTON_WIFI=0` builds without the Wi-Fi stack.
 
 Logs: kernel log from recovery (README Diagnostics), iOS syslog with `idevicesyslog >> out/salami/logs/syslog.txt` started before
 boot (paired with `idevicepair pair`), crash reports with `idevicecrashreport -e out/salami/logs/crashes`.
@@ -38,17 +41,21 @@ boot (paired with `idevicepair pair`), crash reports with `idevicecrashreport -e
 - Boot line: 1000 bytes (unixnu check; DarwinBoot rejects >= 1023). It is full (~988). New always-on args go in
   `PE_builtin_boot_args`; the command line overrides them.
 - Package code reads `sheng-*` argument names (the pin predates the prefix removal).
-- RAM: `owned_memory_size = 0x180000000` (6 GiB). 8 GiB stalls the kernel right after the DarwinBoot hand-off.
+- RAM: 12 GiB (works, as does 8), set in the payload by `tools/deploy.sh` (`tools/salami-mem.py`); board.toml still says 6 GiB. Needs `salami-bootstrap-tables.patch`.
+- A launchd job of ours must run from `/usr/libexec` (addon `wifi-bin`); the system policy refuses `/private/var`.
 - Never write Android's `userdata` (sda14); never run the `fastboot flash userdata` line unixnu prints. `unixnu` is sda15,
   LBA 52943616..61332223. Log window = last 8192 blocks (skip=8380416); diag export region skip=8314880, 65536 blocks.
 - The audio overlay (`board.toml` audio_tool) is OFF: it made BTAudioHALPlugin loop its XPC listeners until audiomxd was killed,
-  which also hid the keyboard. VirtualAudio stays in AllowOnlyNull (see Known issues #2).
+  which also hid the keyboard. VirtualAudio needs `/product/audio` `acoustic-id` = 8017 (Known issues #2).
 - AppSync is on (brightness needs its backboardd tweak) in learn mode (`UNIXNU_APPSYNC_LEARN=1`); pin the iPhone hashes it prints.
 - Don't reuse aston's partition numbers, serial, panel or gauge constants (scripts/ASTON-ONLY.md).
 
 ## Next up (README Known issues)
 
-1. Wi-Fi auto-join: wifid's background scans get no fresh results (only its saved cache from the previous boot, all dropped by
-   maxAge). Compare how its background scan reads results vs Settings' scan (`package/WifiNet.cpp`, Ath12kWifi `nw_mainline.c`).
-2. Audio: get VirtualAudio past AllowOnlyNull (13T port: haptics settings for the model), then the TFA98xx speaker driver.
-3. Corner radius: `display-corner-radius` in board.toml is a 36 pt guess; tune by eye.
+1. Build and install the power button fix (#25, patch `0011`): the image on the phone (2026-12-28) does not have it, and the screen stays black
+   after the power button or auto-lock.
+2. Music videos still turn the whole screen black (#23); `protected-screen` did not fix it. The protected
+   render target has no CPU base address, so the Metal frontend refuses it at step 2.
+3. Not tried yet: `sheng-keep-os` power-off, SpringBoard's own taps (`sheng-ui-haptics`), Bluetooth audio (`sheng-bt-audio=1`, boot menu).
+4. iOS's own vibration (`/product/haptics`).
+5. Corner radius: `display-corner-radius` in board.toml is a 36 pt guess; tune by eye.

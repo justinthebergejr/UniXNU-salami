@@ -24,3 +24,11 @@ aston-migration-rerun.patch
 aston-iouserserver-compact-dispatch.patch
 aston-interface-namer-overlay.patch
 aston-display-window.patch
+salami-bootstrap-tables.patch
+salami-shutdown-keep-os.patch
+salami-icon-environment.patch
+salami-compressor-va.patch
+salami-arm64-apps.patch
+salami-user-apps.patch
+salami-speed-and-bt-audio.patch
+salami-safe-args.patch

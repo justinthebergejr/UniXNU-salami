@@ -39,6 +39,7 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
+#include "NativeIOA2Audio.h"
 }
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
@@ -161,6 +162,7 @@ struct Audio {
     IOSimpleLock *ringLock;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead, ringCount, token, handle;
+    uint32_t kick;                     // the sound device started or stopped a stream: serve() looks at once
     volatile uint32_t up;
     uint32_t toneMs, atten, mode;
     bool tfa;                          // salami's TFA9873s drive the speakers (bit 16 with sheng-audio-tfa=1)
@@ -204,9 +206,11 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }
 // The next answer, waiting up to ms; false on timeout.
-bool nextAnswer(ArAnswer &a, uint32_t ms) {
+// A kickable wait also ends when a stream of the kernel sound device starts or stops.
+bool nextAnswer(ArAnswer &a, uint32_t ms, bool kickable = false) {
     const uint64_t end = nowMs() + ms;
     for (;;) {
+        if (kickable && __atomic_exchange_n(&gAudio.kick, 0u, __ATOMIC_ACQ_REL)) return false;
         uint8_t data[kMessage];
         uint32_t length = 0;
         IOSimpleLockLock(gAudio.ringLock);
@@ -229,7 +233,7 @@ bool nextAnswer(ArAnswer &a, uint32_t ms) {
         uint64_t deadline;
         clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
         IOLockLock(gAudio.lock);
-        if (!gAudio.ringCount) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
+        if (!gAudio.ringCount && !(kickable && gAudio.kick)) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
         IOLockUnlock(gAudio.lock);
     }
 }
@@ -611,6 +615,9 @@ bool setupShared() {
     c->out_anchor_host = mach_absolute_time();
     c->in_anchor_host = c->out_anchor_host;
     c->version = SHENG_AUDIO_VERSION;
+    uint32_t hal = 0;
+    if (!PE_parse_boot_argn("sheng-audio-hal", &hal, sizeof hal) || hal > ShengAudioHalIPhone) hal = ShengAudioHalOff;
+    c->hal_mode = hal;
     __atomic_store_n(&c->magic, SHENG_AUDIO_MAGIC, __ATOMIC_RELEASE);
     return true;
 }
@@ -828,8 +835,182 @@ void captured(const ArAnswer &a) {
     if (gAudio.capturing) while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
 }
 
+// ---- iOS's own sound (sheng-audio-hal=3) ----
+// NativeIOA2Audio (UniXNU) publishes the iPhone's Speaker, Receiver and HPMic as kernel IOAudio2Devices, so the audio server needs no
+// plug-in. Its rings run on the time of the device's start; the pump follows UniXNU-fuxi's: play kReadLag frames behind that time, keep
+// six periods at the DSP, report their progress as the device's clock, set the position back after a stall of more than 40 ms.
+// salami: no speaker protection algorithm runs, so everything is played at least 12 dB down (sheng-audio-cap, in steps of 6 dB). Both
+// amplifiers play the receiver's stream too. The microphone stays silent until the capture path is up.
+// salami: the lag is 2880 frames (60 ms; sheng-audio-lag, 1440 to 2880). The audio server writes at most 192 + 2 * 2048 frames ahead, so the
+// ring's 8192 hold it. What reaches the reader is measured (Ioa2Meter) and printed every ten seconds of sound that had a fault.
+#include "Ioa2Meter.h"
+constexpr uint32_t kIoa2InFlight = 6;
+uint32_t kReadLag = 2880;
+Ioa2Meter gIoa2Meter;
+struct Ioa2 {
+    NativeIOA2SharedState *st;
+    uint32_t route, epoch, paced, cap;
+    uint64_t anchor, readPos, lastDone, pacedTicks;
+    bool active, latched, fadeIn, fadeOut;
+} gIoa2;
+
+uint64_t framesSince(uint64_t anchor, uint64_t now) {
+    if (now <= anchor) return 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - anchor, &ns);
+    return ns / 1000000 * (kRate / 1000) + ns % 1000000 * (kRate / 1000) / 1000000;
+}
+void resetIoa2(bool flowing) {
+    gIoa2.epoch = __atomic_load_n(&gIoa2.st->output_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t anchor = gIoa2.route == NATIVE_IOA2_ROUTE_RECEIVER ? __atomic_load_n(&gIoa2.st->receiver_anchor_host, __ATOMIC_ACQUIRE)
+                                                                      : __atomic_load_n(&gIoa2.st->speaker_anchor_host, __ATOMIC_ACQUIRE);
+    gIoa2.anchor = anchor ? anchor : mach_absolute_time();
+    gIoa2.readPos = gIoa2.lastDone = 0;
+    gIoa2.paced = flowing ? 2 : 0;
+    gIoa2.latched = gIoa2.fadeOut = false;
+    gIoa2.fadeIn = true;
+}
+// One period to the DSP: silence, or the next 480 frames of the route's ring, which are cleared behind the reader.
+bool submitIoa2(bool silence, bool fadeIn, bool fadeOut) {
+    uint8_t b[GPR_MAX_PACKET];
+    const uint64_t n = gAudio.next;
+    const uint32_t slot = (uint32_t)(n % kSlots);
+    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
+    const bool receiver = gIoa2.route == NATIVE_IOA2_ROUTE_RECEIVER;
+    int16_t *ring = receiver ? gIoa2.st->receiver_ring : gIoa2.st->speaker_ring;
+    if (silence || !ring) memset(dst, 0, kPeriodBytes);
+    else {
+        const uint32_t channels = receiver ? 1 : kChannels;
+        const int32_t volume = (int32_t)(native_ioa2_volume_q15(__atomic_load_n(receiver ? &gIoa2.st->receiver_volume
+                                                                                        : &gIoa2.st->speaker_volume, __ATOMIC_RELAXED)) >> gIoa2.cap);
+        for (uint32_t i = 0; i < kPeriodFrames; ++i) {
+            int16_t *src = ring + (gIoa2.readPos + i) % NATIVE_IOA2_RING_FRAMES * channels;
+            ioa2_meter_frame(&gIoa2Meter, src[0], src[channels - 1]);
+            const int32_t gain = fadeIn ? volume * (int32_t)i / (int32_t)kPeriodFrames
+                               : fadeOut ? volume * (int32_t)(kPeriodFrames - 1 - i) / (int32_t)kPeriodFrames : volume;
+            dst[2 * i] = (int16_t)(src[0] * gain >> 15);
+            dst[2 * i + 1] = (int16_t)(src[channels - 1] * gain >> 15);
+            for (uint32_t c = 0; c < channels; ++c) src[c] = 0;
+        }
+        gIoa2.readPos += kPeriodFrames;
+        notePeak(dst, kPeriodFrames * kChannels, 0);
+    }
+    cacheClean(dst, kPeriodBytes);
+    if (!send(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
+    native_audio_stats[4] = native_audio_stats[4] + 1;
+    gAudio.inFlight++;
+    gAudio.next++;
+    return true;
+}
+void pumpIoa2() {
+    if (!gAudio.running) return;
+    if (gIoa2.active && __atomic_load_n(&gIoa2.st->output_epoch, __ATOMIC_ACQUIRE) != gIoa2.epoch) resetIoa2(true);
+    while (gAudio.inFlight < kIoa2InFlight) {
+        if (!gIoa2.active) {
+            const bool last = gIoa2.fadeOut && gIoa2.latched;
+            if (!submitIoa2(!last, false, last)) return;
+            if (last) gIoa2.fadeOut = gIoa2.latched = false;
+            continue;
+        }
+        const uint64_t host = gAudio.inFlight + 1 == kIoa2InFlight && gIoa2.lastDone ? gIoa2.lastDone : mach_absolute_time();
+        const uint64_t elapsed = framesSince(gIoa2.anchor, host);
+        if (!gIoa2.latched) {
+            // Silence until the reader may start and the DSP takes periods at its steady pace.
+            if (elapsed < kReadLag || (gIoa2.paced < 2 && elapsed < 19200)) {if (!submitIoa2(true, false, false)) return; continue;}
+            gIoa2.readPos = elapsed <= kReadLag + 960 ? 0 : elapsed - kReadLag;
+            gIoa2.latched = gIoa2.fadeIn = true;
+        } else if (elapsed > kReadLag) {
+            const uint64_t want = elapsed - kReadLag, off = want > gIoa2.readPos ? want - gIoa2.readPos : gIoa2.readPos - want;
+            if (off > 1920) {gIoa2.readPos = want; gIoa2.fadeIn = true; native_audio_sync[0] = native_audio_sync[0] + 1;}
+        }
+        if (!submitIoa2(false, gIoa2.fadeIn, false)) return;
+        gIoa2.fadeIn = false;
+        gIoa2.fadeOut = true;
+        native_ioa2_on_output_dma(gIoa2.route, gIoa2.readPos + kReadLag - kPeriodFrames, host);
+    }
+}
+void doneIoa2() {
+    const uint64_t now = mach_absolute_time();
+    if (gIoa2.lastDone && gIoa2.latched) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now - gIoa2.lastDone, &ns);
+        if (ns / 1000 > gIoa2Meter.worst_us) gIoa2Meter.worst_us = (uint32_t)(ns / 1000);
+    }
+    if (gIoa2Meter.frames >= 10 * kRate) {
+        gIoa2Meter.resyncs = (uint32_t)native_audio_sync[0] - gIoa2Meter.resyncs_before;
+        if (gIoa2Meter.holes || gIoa2Meter.clipped || gIoa2Meter.resyncs)
+            printf("[audio-ioa2] 10 s: holes=%u longest=%u frames clipped=%u peak=%u jumps=%u slowest period=%u us lag=%u\n", gIoa2Meter.holes,
+                   gIoa2Meter.longest, gIoa2Meter.clipped, gIoa2Meter.peak, gIoa2Meter.resyncs, gIoa2Meter.worst_us, kReadLag);
+        ioa2_meter_restart(&gIoa2Meter, (uint32_t)native_audio_sync[0]);
+    }
+    if (gIoa2.lastDone) gIoa2.paced = now - gIoa2.lastDone >= gIoa2.pacedTicks ? (gIoa2.paced < 8 ? gIoa2.paced + 1 : 8) : 0;
+    gIoa2.lastDone = now;
+    pumpIoa2();
+}
+void startIoa2(uint32_t route) {
+    if (gAudio.running && route == gIoa2.route) {pumpIoa2(); return;}
+    gIoa2.route = route;
+    __atomic_store_n(&gIoa2.st->active_route, route, __ATOMIC_RELEASE);
+    if (gAudio.running) {resetIoa2(true); pumpIoa2(); return;}
+    if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {IOSleep(200); return;}
+    gAudio.next = gAudio.done = gAudio.first = 0;
+    gAudio.inFlight = 0;
+    gAudio.statusRead = false;
+    gAudio.running = true;
+    resetIoa2(false);
+    pumpIoa2();
+    if (gAudio.tfa) powerUpAmps();     // they wait for the bit clock
+    native_audio_stats[14] = native_audio_stats[14] + 1;
+}
+void ioa2Wake(void *, uint32_t, bool) {
+    IOLockLock(gAudio.lock);
+    __atomic_store_n(&gAudio.kick, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
+}
+void publishIoa2() {
+    NativeIOA2Config cfg;
+    native_ioa2_config_init_defaults(&cfg);
+    mach_timebase_info_data_t tb = {};
+    clock_timebase_info(&tb);
+    if (tb.numer && 1000000000ull * tb.denom / tb.numer < 22000000ull) native_ioa2_config_set_slew_19_2mhz(&cfg);
+    PE_parse_boot_argn("sheng-audio-lag", &kReadLag, sizeof kReadLag);
+    if (kReadLag < 1440 || kReadLag > 2880) kReadLag = 2880;
+    cfg.out_safety_frames = 192;
+    cfg.out_latency_frames = kReadLag + kIoa2InFlight * kPeriodFrames;
+    cfg.initial_route = NATIVE_IOA2_ROUTE_SPEAKER;
+    cfg.endpoint_mask = NATIVE_IOA2_EP_ALL;
+    PE_parse_boot_argn("sheng-audio-ep", &cfg.endpoint_mask, sizeof cfg.endpoint_mask);
+    cfg.manufacturer = "Apple";
+    cfg.service_counters = native_audio_service;
+    cfg.on_endpoint_active = ioa2Wake;
+    gIoa2.cap = 2;
+    PE_parse_boot_argn("sheng-audio-cap", &gIoa2.cap, sizeof gIoa2.cap);
+    if (gIoa2.cap > 8) gIoa2.cap = 8;
+    nanoseconds_to_absolutetime(7000000ULL, &gIoa2.pacedTicks);
+    const int rc = native_ioa2_audio_publish(&cfg);
+    if (!rc) gIoa2.st = native_ioa2_audio_state();
+    printf("[audio-ioa2] published rc=%d endpoints=%#x cap=-%u dB\n", rc, cfg.endpoint_mask, gIoa2.cap * 6);
+}
+void serveIoa2() {
+    const bool speaker = __atomic_load_n(&gIoa2.st->speaker_running, __ATOMIC_ACQUIRE), receiver = __atomic_load_n(&gIoa2.st->receiver_running, __ATOMIC_ACQUIRE);
+    gIoa2.active = speaker || receiver;
+    if (gIoa2.active) {gAudio.stopAsked = 0; startIoa2(speaker ? NATIVE_IOA2_ROUTE_SPEAKER : NATIVE_IOA2_ROUTE_RECEIVER);}
+    else if (gAudio.running && !gAudio.stopAsked) {gAudio.stopAsked = nowMs(); pumpIoa2();}
+    else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
+    else pumpIoa2();
+    native_ioa2_audio_tick();
+}
+
 void handle(const ArAnswer &a) {
-    if (a.opcode == AR_OP_WRITE_DONE) {
+    if (a.opcode == AR_OP_WRITE_DONE && gIoa2.st) {
+        native_audio_stats[5] = native_audio_stats[5] + 1;
+        if (a.status) native_audio_stats[1] = (int32_t)a.status;
+        if (gAudio.inFlight) gAudio.inFlight--;
+        gAudio.done++;
+        doneIoa2();
+        if (gAudio.running && !gAudio.statusRead && gAudio.done == 30) {readAmpStatus(); gAudio.statusRead = true;}
+    } else if (a.opcode == AR_OP_WRITE_DONE) {
         native_audio_stats[5] = native_audio_stats[5] + 1;
         if (a.status) native_audio_stats[1] = (int32_t)a.status;
         if (gAudio.inFlight) gAudio.inFlight--;
@@ -852,7 +1033,8 @@ void serve(uint32_t ms) {
     const uint64_t end = ms ? nowMs() + ms : 0;
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
-        if (!ms) {
+        if (!ms && gIoa2.st) serveIoa2();
+        else if (!ms) {
             // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
             if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
             else if (gAudio.running && !gAudio.stopAsked) gAudio.stopAsked = nowMs();
@@ -861,7 +1043,7 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000, true)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -1280,6 +1462,8 @@ void audioThread(void *, wait_result_t) {
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - start);
     stage(60);
+    uint32_t hal = 0;
+    if (PE_parse_boot_argn("sheng-audio-hal", &hal, sizeof hal) && hal == 3 && gAudio.tfa) publishIoa2();
     if (gAudio.mode & 8) {
         thread_t thread;
         if (kernel_thread_start(lockSoundThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

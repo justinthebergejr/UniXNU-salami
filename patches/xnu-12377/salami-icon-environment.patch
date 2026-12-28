@@ -1,0 +1,49 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6742,6 +6742,33 @@
+ 
+ 
+ /*
++ * salami: which renderer iconservicesagent may use (sheng-icons, boot menu). launchd starts it with FORCE_SOFTWARE_RENDERER=0 and
++ * CI_ENABLE_METAL_GPU=0 (board.toml). With the second, Core Image has neither Metal nor OpenGL ES, so CoreUI cannot draw any SF Symbol
++ * of an icon ("failed to produce foreground layer") and the icon cache keeps the empty results.
++ *   3 (default) the Core Image variable is renamed, so Core Image chooses by itself
++ *   2 software renderer, Core Image without Metal        1 both variables as launchd set them
++ */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++static void
++salami_icon_environment(char *entry)
++{
++	uint32_t mode = 3;
++
++	if (strcmp(entry, "CI_ENABLE_METAL_GPU=0") == 0) {
++		PE_parse_boot_argn("sheng-icons", &mode, sizeof mode);
++		if (mode == 3) {
++			entry[0] = 'X';
++		}
++		printf("salami icons: mode %u\n", mode);
++	} else if (strcmp(entry, "FORCE_SOFTWARE_RENDERER=0") == 0) {
++		PE_parse_boot_argn("sheng-icons", &mode, sizeof mode);
++		if (mode == 2) {
++			entry[sizeof "FORCE_SOFTWARE_RENDERER=" - 1] = '1';
++		}
++	}
++}
++
++/*
+  * exec_extract_strings
+  *
+  * Copy arguments and environment from user space into work area; we may
+@@ -6929,10 +6956,12 @@
+ 		/*
+ 		 * av[n...] = env[n]
+ 		 */
++		char *salami_entry = imgp->ip_strendp;
+ 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
+ 		if (error) {
+ 			goto bad;
+ 		}
++		salami_icon_environment(salami_entry);
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;

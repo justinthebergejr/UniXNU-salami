@@ -54,7 +54,10 @@ def edit_args(line, edits):
                 words = [edit if w.split('=', 1)[0] == key else w for w in words]
             else:
                 words.append(edit)
-    return ' '.join(words)
+    line = ' '.join(words)
+    if len(line) > 1000:
+        raise SystemExit(f'the boot line with {edits!r} has {len(line)} bytes; at most 1000 boot')
+    return line
 
 
 def main():

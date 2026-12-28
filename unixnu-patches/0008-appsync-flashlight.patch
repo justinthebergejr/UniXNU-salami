@@ -1,0 +1,327 @@
+diff --git a/scripts/appsync/Flashlight.m b/scripts/appsync/Flashlight.m
+new file mode 100644
+index 0000000..a46fa8b
+--- /dev/null
++++ b/scripts/appsync/Flashlight.m
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// The flashlight button without the camera service. AVFlashlight normally opens com.apple.coremedia.flashlight in cameracaptured, which
++// needs an Apple camera. In SpringBoard only (it owns the Control Center and lock screen button), the class drives the board's own torch
++// through kern.salami_torch (package/FuxiFlashProbe.cpp); the limits and the thermal and fault shut-off are the kernel driver's.
++// Where that sysctl fails (sheng-flash=0, or the hardware did not answer) the class reports that there is no flashlight.
++#import <Foundation/Foundation.h>
++#import <objc/runtime.h>
++#import <dlfcn.h>
++#import <errno.h>
++#import <float.h>
++#import <string.h>
++#import <sys/sysctl.h>
++
++static const char kTorch[] = "kern.salami_torch";
++static Ivar internalIvar, availableIvar, flashlightIvar;
++
++// Stands in for FigFlashlight, the camera service's side: AVFlashlight's init gives up (returns nil) when setup leaves none. The methods
++// that would use it are replaced below; whatever else reaches it is answered with zero.
++@interface UniXNUTorch : NSObject
++@end
++@implementation UniXNUTorch
++static uintptr_t zero(id self, SEL command) { (void)self; (void)command; return 0; }
+++ (BOOL)resolveInstanceMethod:(SEL)name { return class_addMethod(self, name, (IMP)zero, "Q@:"); }
++@end
++
++static BOOL readTorch(int *level) {
++    size_t size = sizeof(*level);
++    return !sysctlbyname(kTorch, level, &size, NULL, 0);
++}
++
++static BOOL writeTorch(int level) {
++    if (!sysctlbyname(kTorch, NULL, NULL, &level, sizeof(level))) return YES;
++    NSLog(@"[UniXNU flashlight] level %d refused: %s", level, strerror(errno));
++    return NO;
++}
++
++static BOOL hasFlashlight(id self, SEL command) {
++    (void)self; (void)command;
++    int level;
++    return readTorch(&level);
++}
++
++// Replaces the connection to the camera service: available from the start.
++static UniXNUTorch *torch;   // one for every AVFlashlight, never released
++static void setup(id self, SEL command, BOOL preserving) {
++    (void)command; (void)preserving;
++    id internal = object_getIvar(self, internalIvar);
++    if (!internal) return;
++    object_setIvar(internal, flashlightIvar, torch);
++    *(BOOL *)((char *)(__bridge void *)internal + ivar_getOffset(availableIvar)) = YES;
++}
++
++static void nothing(id self, SEL command) { (void)self; (void)command; }
++
++static float currentLevel(id self, SEL command) {
++    (void)self; (void)command;
++    int level = 0;
++    return readTorch(&level) ? (float)level / 1000.0f : 0.0f;
++}
++
++static BOOL setLevel(id self, SEL command, float level, NSError *__autoreleasing *error) {
++    (void)command;
++    if (level == FLT_MAX) level = 1.0f;   // AVFlashlight's "as bright as possible"
++    if (!(level >= 0.0f && level <= 1.0f)) {
++        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
++        return NO;
++    }
++    [self willChangeValueForKey:@"flashlightLevel"];
++    BOOL done = writeTorch((int)(level * 1000.0f + 0.5f));
++    [self didChangeValueForKey:@"flashlightLevel"];
++    if (!done && error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil];
++    return done;
++}
++
++static BOOL powerOn(id self, SEL command, NSError *__autoreleasing *error) { return setLevel(self, command, 1.0f, error); }
++static void powerOff(id self, SEL command) { setLevel(self, command, 0.0f, NULL); }
++
++// Every method must have the shape this was written against (24A446) before the first one is replaced.
++BOOL UniXNUInstallFlashlight(Class flashlight) {
++    struct { const char *name, *type; BOOL onClass; IMP replacement; } hooks[] = {
++        {"hasFlashlight", "B@:", YES, (IMP)hasFlashlight},
++        {"_setupFlashlightPreservingState:", "v@:B", NO, (IMP)setup},
++        {"_teardownFlashlight", "v@:", NO, (IMP)nothing},
++        {"_reconnectToServer", "v@:", NO, (IMP)nothing},
++        {"flashlightLevel", "f@:", NO, (IMP)currentLevel},
++        {"setFlashlightLevel:withError:", "B@:f^@", NO, (IMP)setLevel},
++        {"turnPowerOnWithError:", "B@:^@", NO, (IMP)powerOn},
++        {"turnPowerOff", "v@:", NO, (IMP)powerOff},
++    };
++    enum { kCount = sizeof(hooks) / sizeof(hooks[0]) };
++    Method methods[kCount];
++    if (!flashlight) return NO;
++    internalIvar = class_getInstanceVariable(flashlight, "_internal");
++    Class internal = objc_getClass("AVFlashlightInternal");
++    availableIvar = internal ? class_getInstanceVariable(internal, "available") : NULL;
++    flashlightIvar = internal ? class_getInstanceVariable(internal, "flashlight") : NULL;
++    if (!internalIvar || !availableIvar || !flashlightIvar || ivar_getTypeEncoding(flashlightIvar)[0] != '@' || strcmp(ivar_getTypeEncoding(availableIvar), @encode(BOOL))) {
++        NSLog(@"[UniXNU flashlight] AVFlashlight's variables differ; inactive");
++        return NO;
++    }
++    for (int i = 0; i < kCount; i++) {
++        SEL name = sel_registerName(hooks[i].name);
++        methods[i] = hooks[i].onClass ? class_getClassMethod(flashlight, name) : class_getInstanceMethod(flashlight, name);
++        char seen[16] = "", part[16];
++        if (methods[i]) {
++            method_getReturnType(methods[i], part, sizeof(part));
++            strlcat(seen, part, sizeof(seen));
++            for (unsigned a = 0; a < method_getNumberOfArguments(methods[i]); a++) {
++                method_getArgumentType(methods[i], a, part, sizeof(part));
++                strlcat(seen, part, sizeof(seen));
++            }
++        }
++        if (strcmp(seen, hooks[i].type)) {
++            NSLog(@"[UniXNU flashlight] %s is \"%s\", expected \"%s\"; inactive", hooks[i].name, seen, hooks[i].type);
++            return NO;
++        }
++    }
++    torch = [UniXNUTorch new];
++    for (int i = 0; i < kCount; i++) method_setImplementation(methods[i], hooks[i].replacement);
++    return YES;
++}
++
++__attribute__((constructor)) static void start(void) {
++    if (strcmp(getprogname(), "SpringBoard")) return;
++    @autoreleasepool {
++        dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW);
++        int level = 0;
++        BOOL hooked = UniXNUInstallFlashlight(objc_getClass("AVFlashlight"));
++        NSLog(@"[UniXNU flashlight] hooked=%d torch=%d", hooked, readTorch(&level));
++    }
++}
+diff --git a/scripts/appsync/Haptics.m b/scripts/appsync/Haptics.m
+new file mode 100644
+index 0000000..97695f2
+--- /dev/null
++++ b/scripts/appsync/Haptics.m
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// iOS's own taps on a motor that is not Apple's. UIKit builds every feedback (long press, sliders, switches, the passcode), then drops it
++// in one place, "cannot play feedback (enabled=0)", because the device has no Taptic Engine. In SpringBoard only, that place also asks the
++// board's motor for one tap through kern.salami_haptic (package/FuxiHapticsProbe.cpp), which refuses while the driver is off or not ready.
++#import <Foundation/Foundation.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <objc/message.h>
++#import <objc/runtime.h>
++#import <mach/mach_time.h>
++#import <string.h>
++#import <sys/sysctl.h>
++
++static const char kHaptic[] = "kern.salami_haptic";
++static const uint64_t kGapNanos = 60000000;   // the driver takes 58 ms for one tap
++typedef void (*PlayFeedback)(id, SEL, id, double, double *, BOOL, CGPoint);
++static PlayFeedback original;
++
++// 0.3 ... 1.0 of the motor's tap, from the volume UIKit gives this feedback; a pattern has none and gets the middle.
++int UniXNUHapticStrength(id feedback) {
++    SEL parameters = sel_registerName("hapticParameters"), volume = sel_registerName("volume");
++    if (![feedback respondsToSelector:parameters]) return 600;
++    id values = ((id (*)(id, SEL))objc_msgSend)(feedback, parameters);
++    Method method = values ? class_getInstanceMethod(object_getClass(values), volume) : NULL;
++    if (!method || method_getTypeEncoding(method)[0] != 'f') return 600;
++    float level = ((float (*)(id, SEL))objc_msgSend)(values, volume);
++    if (!(level > 0.0f)) return 0;   // silent, or not a number
++    return 300 + (int)((level > 1.0f ? 1.0f : level) * 700.0f);
++}
++
++static void play(id self, SEL command, id feedback, double interval, double *since, BOOL regular, CGPoint location) {
++    static _Atomic uint64_t last;
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    int strength = feedback ? UniXNUHapticStrength(feedback) : 0;
++    if (strength && now - last >= kGapNanos) {
++        last = now;
++        sysctlbyname(kHaptic, NULL, NULL, &strength, sizeof(strength));
++    }
++    original(self, command, feedback, interval, since, regular, location);
++}
++
++// The method must have the shape this was written against (24A446).
++BOOL UniXNUInstallHaptics(Class generator) {
++    Method method = generator ? class_getInstanceMethod(generator, sel_registerName("_playFeedback:withMinimumIntervalPassed:since:prefersRegularPace:atLocation:")) : NULL;
++    char seen[64] = "", part[24];
++    for (unsigned a = 0; method && a < method_getNumberOfArguments(method); a++) {
++        method_getArgumentType(method, a, part, sizeof(part));
++        strlcat(seen, part, sizeof(seen));
++    }
++    if (strcmp(seen, "@:@d^dB{CGPoint=dd}")) {
++        NSLog(@"[UniXNU haptics] the feedback method is \"%s\"; inactive", seen);
++        return NO;
++    }
++    original = (PlayFeedback)method_getImplementation(method);
++    method_setImplementation(method, (IMP)play);
++    return YES;
++}
++
++__attribute__((constructor)) static void start(void) {
++    if (strcmp(getprogname(), "SpringBoard")) return;
++    @autoreleasepool {
++        int ready = 0;
++        size_t size = sizeof(ready);
++        BOOL present = !sysctlbyname(kHaptic, &ready, &size, NULL, 0);
++        BOOL hooked = present && UniXNUInstallHaptics(objc_getClass("UIFeedbackGenerator"));
++        NSLog(@"[UniXNU haptics] hooked=%d motor=%d ready=%d", hooked, present, ready);
++    }
++}
+diff --git a/scripts/appsync/build.py b/scripts/appsync/build.py
+index 5adb5e4..68bd792 100644
+--- a/scripts/appsync/build.py
++++ b/scripts/appsync/build.py
+@@ -84,7 +84,7 @@ def build(os_root, output):
+         sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-path', capture=True).stdout.strip()
+         flags = ['-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-fobjc-arc', '-O2',
+                  '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation']
+-        run('xcrun', 'clang', *flags, '-dynamiclib', ROOT / 'AppSync.m', ROOT / 'Signing.m', ROOT / 'BacklightMode.m', '-install_name', DYLIB,
++        run('xcrun', 'clang', *flags, '-dynamiclib', ROOT / 'AppSync.m', ROOT / 'Signing.m', ROOT / 'BacklightMode.m', ROOT / 'Flashlight.m', ROOT / 'Haptics.m', '-install_name', DYLIB,
+             '-Wl,-reexport_framework,Foundation', '-Wl,-compatibility_version,3000',
+             '-Wl,-current_version,5027.0.69',
+             '-o', work / 'lib/UniXNUAppSync.dylib')
+diff --git a/scripts/appsync/test-flashlight.m b/scripts/appsync/test-flashlight.m
+new file mode 100644
+index 0000000..7ae32a5
+--- /dev/null
++++ b/scripts/appsync/test-flashlight.m
+@@ -0,0 +1,53 @@
++// Runs Flashlight.m against a stand-in AVFlashlight and torch sysctl on the Mac:
++//   clang -fobjc-arc -Wall -Wextra -Werror -Dsysctlbyname=fake_sysctl Flashlight.m test-flashlight.m -framework Foundation -o t && ./t
++#import <Foundation/Foundation.h>
++#import <float.h>
++#import <errno.h>
++#undef NDEBUG
++#import <assert.h>
++static int torch, present = 1, refuse;
++int fake_sysctl(const char *n, void *o, size_t *os, void *v, size_t vs) {
++    assert(!strcmp(n, "kern.salami_torch")); (void)os; (void)vs;
++    if (!present) { errno = ENOENT; return -1; }
++    if (o) *(int *)o = torch;
++    if (v) { if (refuse) { errno = EIO; return -1; } torch = *(int *)v; }
++    return 0;
++}
++@interface AVFlashlightInternal : NSObject { @public BOOL available; __unsafe_unretained id flashlight; float flashlightLevel; } @end
++@implementation AVFlashlightInternal @end
++@interface AVFlashlight : NSObject { AVFlashlightInternal *_internal; } @property(readonly) float flashlightLevel; @end
++@implementation AVFlashlight
+++ (BOOL)hasFlashlight { return NO; }
++- (instancetype)init { if (![AVFlashlight hasFlashlight]) return nil; self = [super init]; _internal = [AVFlashlightInternal new]; [self _setupFlashlightPreservingState:NO]; [_internal->flashlight performSelector:@selector(notifyForCurrentState)]; return _internal->flashlight ? self : nil; }   // as 24A446: nil without the service object
++- (void)notifyForCurrentState {}
+++ (BOOL)automaticallyNotifiesObserversForKey:(NSString *)k { (void)k; return NO; }
++- (void)_setupFlashlightPreservingState:(BOOL)p { (void)p; abort(); }
++- (void)_teardownFlashlight { abort(); }
++- (void)_reconnectToServer { abort(); }
++- (BOOL)isAvailable { return _internal->available; }
++- (float)flashlightLevel { return -1; }
++- (BOOL)setFlashlightLevel:(float)l withError:(NSError **)e { (void)l; (void)e; abort(); }
++- (BOOL)turnPowerOnWithError:(NSError **)e { (void)e; abort(); }
++- (void)turnPowerOff { abort(); }
++@end
++@interface Bad : NSObject { AVFlashlightInternal *_internal; } @end
++@implementation Bad + (BOOL)hasFlashlight { return NO; } @end
++BOOL UniXNUInstallFlashlight(Class c);
++@interface Obs : NSObject @property int n; @end
++@implementation Obs - (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x { (void)k;(void)o;(void)c;(void)x; self.n++; } @end
++int main(void) { @autoreleasepool {
++    assert(!UniXNUInstallFlashlight(Nil)); assert(!UniXNUInstallFlashlight([Bad class])); assert(![Bad hasFlashlight]);
++    assert(UniXNUInstallFlashlight([AVFlashlight class]));
++    present = 0; assert(![AVFlashlight hasFlashlight]); assert(![AVFlashlight new]); present = 1;
++    AVFlashlight *f = [AVFlashlight new]; assert(f && f.isAvailable && f.flashlightLevel == 0);
++    Obs *o = [Obs new]; [f addObserver:o forKeyPath:@"flashlightLevel" options:0 context:nil];
++    NSError *e = nil;
++    assert([f setFlashlightLevel:0.25f withError:&e] && torch == 250 && f.flashlightLevel == 0.25f && o.n == 1);
++    assert([f setFlashlightLevel:FLT_MAX withError:&e] && torch == 1000);
++    assert(![f setFlashlightLevel:1.5f withError:&e] && e && torch == 1000); e = nil;
++    assert(![f setFlashlightLevel:NAN withError:&e] && e && torch == 1000); e = nil;
++    [f turnPowerOff]; assert(torch == 0); assert([f turnPowerOnWithError:&e] && torch == 1000);
++    torch = 500; assert(f.flashlightLevel == 0.5f);
++    refuse = 1; assert(![f setFlashlightLevel:0.75f withError:&e] && e && torch == 500);
++    [f removeObserver:o forKeyPath:@"flashlightLevel"]; puts("PASS flashlight hook");
++} }
+diff --git a/scripts/appsync/test-haptics.m b/scripts/appsync/test-haptics.m
+new file mode 100644
+index 0000000..f9c5b0a
+--- /dev/null
++++ b/scripts/appsync/test-haptics.m
+@@ -0,0 +1,39 @@
++// Runs Haptics.m against a stand-in UIFeedbackGenerator and motor sysctl on the Mac:
++//   clang -fobjc-arc -Wall -Wextra -Werror -Dsysctlbyname=fake_sysctl Haptics.m test-haptics.m -framework Foundation -o t && ./t
++#import <Foundation/Foundation.h>
++#import <unistd.h>
++#undef NDEBUG
++#import <assert.h>
++static int taps, strength, passed;
++int fake_sysctl(const char *n, void *o, size_t *os, void *v, size_t vs) {
++    assert(!strcmp(n, "kern.salami_haptic") && !o && !os && vs == sizeof(int)); taps++; strength = *(int *)v; return 0;
++}
++@interface Parameters : NSObject @property float volume; @end
++@implementation Parameters @end
++@interface Feedback : NSObject @property Parameters *hapticParameters; @end
++@implementation Feedback @end
++@interface UIFeedbackGenerator : NSObject @end
++@implementation UIFeedbackGenerator
++- (void)_playFeedback:(id)f withMinimumIntervalPassed:(double)i since:(double *)s prefersRegularPace:(BOOL)r atLocation:(CGPoint)p {
++    (void)f; assert(i == 0.25 && s && *s == 7 && r && p.x == 3 && p.y == 4); passed++;
++}
++@end
++@interface Bad : NSObject @end
++@implementation Bad
++- (void)_playFeedback:(id)f withMinimumIntervalPassed:(double)i since:(double)s prefersRegularPace:(BOOL)r atLocation:(CGPoint)p { (void)f; (void)i; (void)s; (void)r; (void)p; }
++@end
++BOOL UniXNUInstallHaptics(Class c);
++static void play(UIFeedbackGenerator *g, id f) { double s = 7; [g _playFeedback:f withMinimumIntervalPassed:0.25 since:&s prefersRegularPace:YES atLocation:(CGPoint){3, 4}]; }
++int main(void) { @autoreleasepool {
++    assert(!UniXNUInstallHaptics(Nil) && !UniXNUInstallHaptics([NSObject class]) && !UniXNUInstallHaptics([Bad class]));
++    assert(UniXNUInstallHaptics([UIFeedbackGenerator class]));
++    UIFeedbackGenerator *g = [UIFeedbackGenerator new]; Feedback *f = [Feedback new]; f.hapticParameters = [Parameters new];
++    f.hapticParameters.volume = 1; play(g, f); assert(taps == 1 && strength == 1000 && passed == 1);
++    play(g, f); assert(taps == 1 && passed == 2);                       // too soon for another tap, still handed on
++    usleep(70000); f.hapticParameters.volume = 0; play(g, f); assert(taps == 1 && passed == 3);
++    f.hapticParameters.volume = NAN; play(g, f); assert(taps == 1);
++    f.hapticParameters.volume = 5; play(g, f); assert(taps == 2 && strength == 1000);
++    usleep(70000); play(g, [NSObject new]); assert(taps == 3 && strength == 600);   // a pattern without a volume
++    usleep(70000); play(g, nil); assert(taps == 3 && passed == 7);
++    puts("PASS haptics hook");
++} }

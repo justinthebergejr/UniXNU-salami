@@ -512,17 +512,21 @@ BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
                  (ROOT / 'drivers/QcaBluetooth' if (ROOT / 'drivers/QcaBluetooth').is_dir() else DEVICE / 'drivers/QcaBluetooth'))
 require((BLUETOOTH / 'include/qbt.h').exists(), 'QcaBluetooth module directory')
 board_objects = []
+# salami: slow-path drivers are optimized for size. With the slider, vibration and IOAudio2 devices the native kernel was one 16 KiB page
+# larger than the room after the retained kexts ("Native code would collide with collection data", 2026-12-28).
+COLD = {'AdspProbe', 'AudioProbe', 'BluetoothProbe', 'FuxiFlashProbe', 'FuxiHapticsProbe', 'SalamiSlider', 'WifiProbe'}
 # The boot screen draws text with Mu-Silicium's Font.h (the panic screen's font), from the firmware tree UNIXNU_UEFI names.
 FONT = Path(os.environ.get('UNIXNU_UEFI') or ROOT / 'uefi-sheng') / 'Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib'
 require((FONT / 'Font.h').exists(), 'Mu-Silicium FrameBufferSerialPortLib/Font.h (UNIXNU_UEFI)')
 for stem, extra in [('AstonBootScreen', ('-I', str(FONT))), ('AstonDisplayWindow', ()), ('AstonStorageTraits', ()), ('AstonPanel', ()), ('AstonDisplaySurvey', ()), ('CpuFreqProbe', ())] +                    ([('WifiProbe', ('-I', str(WIFI / 'include')))] if WITH_WIFI else []) + [
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ()), ('AudioProbe', ()),
+                    ('AdspProbe', ()), ('AudioProbe', ('-I', str(DEVICE / 'package/NativeIOA2Audio'))), ('FuxiFlashProbe', ()),
+                    ('FuxiHapticsProbe', ()), ('SalamiSlider', ()),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('BatteryProbe', ()),
                     # GPU power, GMU and the Metal accelerator publication (sheng-gpu-power, sheng-gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
-    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
+    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), (*extra, '-Os') if stem in COLD else extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in ([('WifiNet', ('-I', str(WIFI / 'include')))] if WITH_WIFI else []) + [
         ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ())]:
@@ -541,9 +545,24 @@ if not WITH_WIFI:
     # The stand-ins the kernel link needs for the display and Bluetooth probes' references to the WiFi stack.
     compile_c(KITS / 'WifiAbsent.c', board_dir / 'WifiAbsent.o')
     board_objects.append(board_dir / 'WifiAbsent.o')
+# iOS's own sound (sheng-audio-hal=3): UniXNU's NativeIOA2Audio against this kernelcache's IOAudio2Family. The class is compiled to
+# assembly so that patch_ioa2_asm.py can drop its static initializer (it registers late) and set the original vtable's PAC diversities,
+# which it checks slot by slot against the decompressed kernelcache.
+IOA2 = DEVICE / 'package/NativeIOA2Audio'
+compile_c(IOA2 / 'NativeIOA2Core.c', board_dir / 'NativeIOA2Core.o')
+compile_cpp(IOA2 / 'NativeIOA2Audio.cpp', board_dir / 'NativeIOA2Audio.raw.s', ('-S', '-Os', '-Wno-unused-command-line-argument', '-I', str(IOA2)))
+kernelcache = Path(os.environ['UNIXNU_ROOT']) / 'out/ipsw/24A446/kernelcache.decompressed'
+print(run([sys.executable, IOA2 / 'patch_ioa2_asm.py', '--abi', 'ios27-24A446', '--in', board_dir / 'NativeIOA2Audio.raw.s',
+           '--out', board_dir / 'NativeIOA2Audio.s', '--kernelcache', kernelcache], text=True), end='')
+for source_s, name in ((board_dir / 'NativeIOA2Audio.s', 'NativeIOA2Audio.late.o'), (IOA2 / 'IOAudio2Bindings.S', 'IOAudio2Bindings.o')):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', source_s, '-o', board_dir / name])
+board_objects += [board_dir / name for name in ('NativeIOA2Core.o', 'NativeIOA2Audio.late.o', 'IOAudio2Bindings.o')]
 # The audio DSP's firmware file reader goes through the VFS: BSD flags.
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'AdspFirmware.o')
+# The real-time clock (sheng-rtc), called by BootWatchdogPolicy.c in the storage archive; its offset is a file on Data.
+compile_c(KITS / 'SalamiClock.c', board_dir / 'SalamiClock.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
+board_objects.append(board_dir / 'SalamiClock.o')
 if WITH_WIFI:
     board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI,
                                                                    board_dir / 'ath12k-wifi'], text=True).splitlines() if line.startswith('OBJ ')]

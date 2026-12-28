@@ -1,0 +1,90 @@
+diff --git a/bsd/kern/appsync_trust.inc b/bsd/kern/appsync_trust.inc
+index 70471d8..79e764a 100644
+--- a/bsd/kern/appsync_trust.inc
++++ b/bsd/kern/appsync_trust.inc
+@@ -28,6 +28,16 @@ appsync_user_code_path(const char *path)
+ 	return false;
+ }
+ 
++/* An app (or its extension) that this file trusts: see load_code_signature(). */
++bool appsync_is_user_code(const char *path);
++bool
++appsync_is_user_code(const char *path)
++{
++	uint32_t enabled = 0;
++	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
++	return enabled == 1 && appsync_user_code_path(path);
++}
++
+ kern_return_t
+ appsync_trust_user_code(const char *path, const uint8_t cdhash[20], uint8_t hash_type)
+ {
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 7b0e929..2604ad9 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -68,6 +68,7 @@
+ 
+ 
+ #include <kern/counter.h>
++#include <kern/task.h>
+ #include <sys/param.h>
+ #include <sys/buf.h>
+ #include <sys/kernel.h>
+@@ -1926,7 +1927,14 @@ found:
+ 	 * sandbox refuses the read, and a page size of -1 refused every IOSurface it was to draw into.
+ 	 */
+ 	const bool page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
+-	if (!from_kernel && !page_size_read) {
++	/*
++	 * salami: SpringBoard's sandbox refuses writes to names it does not know. Only SpringBoard itself (a platform task, so no
++	 * installed app of that name) may set the flashlight and play its own taps; the handlers check the values.
++	 */
++	const bool springboard_write = !from_kernel && req->newptr != USER_ADDR_NULL && namestring != NULL &&
++	    (strcmp(namestring, "kern.salami_torch") == 0 || strcmp(namestring, "kern.salami_haptic") == 0) &&
++	    task_get_platform_binary(current_task()) && strcmp(proc_best_name(current_proc()), "SpringBoard") == 0;
++	if (!from_kernel && !page_size_read && !springboard_write) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 18cc33d..ce6c862 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -100,6 +100,9 @@
+ 
+ #include "kern_exec_internal.h"
+ 
++extern bool appsync_is_user_code(const char *path);     /* appsync_trust.inc */
++extern uint32_t salami_arm64_apps;                      /* vm_shared_region.c */
++
+ #if __arm64__
+ #include <arm64/x86_64_compat.h>
+ 
+@@ -3919,6 +3922,26 @@ out:
+ 
+ 		result->csflags |= blob->csb_flags;
+ 		result->platform_binary = blob->csb_platform_binary;
++#if __has_feature(ptrauth_calls)
++		/*
++		 * salami: AppSync trusts an installed app's code through the trust
++		 * cache, which also makes AMFI call it a platform binary. As a task
++		 * it is a third party app: without this it gets the Mach rules of
++		 * Apple's own processes and is killed for what apps may do (crash
++		 * reporters' task_swap_exception_ports, EXC_GUARD
++		 * SET_EXCEPTION_BEHAVIOR). The code stays trusted, and AMFI's and
++		 * the VM's signature checks are not changed. sheng-arm64-apps=0:
++		 * as before.
++		 */
++		if (result->platform_binary && salami_arm64_apps) {
++			char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++			int length = MAXPATHLEN;
++			if (vn_getpath(vp, path, &length) == 0 && appsync_is_user_code(path)) {
++				result->platform_binary = 0;
++			}
++			kfree_data(path, MAXPATHLEN);
++		}
++#endif /* __has_feature(ptrauth_calls) */
+ 		result->cs_end_offset = blob->csb_end_offset;
+ 	}
+ 	if (addr != 0) {

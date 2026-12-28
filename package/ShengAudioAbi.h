@@ -26,13 +26,17 @@ enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput 
 /* Scalar input: the address of CoreAudio's host clock frequency constant in the caller (24 MHz, the timer of Apple's chips); the service
  * sets it to this board's timer frequency. */
 enum {ShengAudioSetHostClock = 4};
+/* Off: the plug-in withdraws. One device: "ShengAudioDevice" with both directions. iPhone: the devices the iPhone's routing layer
+ * (VirtualAudio) looks for by UID: "Speaker" (output), "Codec" (microphone), and the silent "Hawking" (input) and "Actuator" (output, the
+ * Taptic Engine's name in the iPhone17,2 device tree). */
+enum {ShengAudioHalOff = 0, ShengAudioHalOneDevice = 1, ShengAudioHalIPhone = 2};
 enum {ShengAudioOutputRunning = 1u << 0, ShengAudioInputRunning = 1u << 1, ShengAudioOutputReady = 1u << 2, ShengAudioInputReady = 1u << 3};
 
 typedef struct {
     uint32_t magic, version;
     uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
     volatile uint32_t state;                 /* ShengAudio*Running / *Ready bits */
-    uint32_t reserved0;
+    uint32_t hal_mode;                       /* sheng-audio-hal: ShengAudioHal*, what the plug-in offers the audio server */
     uint64_t ticks_per_frame_q32;            /* host ticks per frame, 32.32 fixed point */
     volatile uint64_t out_anchor_host, in_anchor_host;
     volatile uint64_t out_frames, in_frames; /* frames the service consumed / produced so far */

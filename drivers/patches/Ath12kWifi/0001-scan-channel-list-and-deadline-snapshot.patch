@@ -29,10 +29,10 @@ index f60bd25..d84dbbb 100644
        request->req.channels[request->req.n_channels++] = channel;
    }
 diff --git a/src/nw_mainline.c b/src/nw_mainline.c
-index b086bc0..0d3d44b 100644
+index b086bc0..4712c5b 100644
 --- a/src/nw_mainline.c
 +++ b/src/nw_mainline.c
-@@ -12,11 +12,13 @@ static spinlock_t boundary_lock;
+@@ -12,11 +12,14 @@ static spinlock_t boundary_lock;
  static struct nw_wifi_status status;
  static struct nw_bss_info *bsses;
  static unsigned bss_count, rx_drops;
@@ -42,12 +42,35 @@ index b086bc0..0d3d44b 100644
  static struct ui_request ui;
  static struct { bool pending, enabled; unsigned revision; } radio;
  static u64 scan_deadline;
++static u64 bss_time;   /* lx_now_ms() when bsses was filled */
  static bool scan_waiting;
 +static unsigned scan_flags;   /* NW_SCAN_* from nw_wifi_scan_config */
  static u64 join_deadline;
  static bool join_waiting;
  struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
-@@ -190,14 +192,19 @@ int nw_mainline_init(void) {
+@@ -44,7 +47,11 @@ static void scan_snapshot(struct net_device *dev) {
+   struct cfg80211_registered_device *rdev = wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
+   struct cfg80211_internal_bss *entry;
+   rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);
+-  bss_count = 0;
++  bss_count = 0; bss_time = lx_now_ms();
++  /* A network the finishing scan heard counts as heard now: its first channels are up to 12 s old by the end, and the requester asks for
++   * results younger than 10 s. The cap keeps a scan nobody here started (an old deadline) from making older entries new. */
++  const u64 scan_start = scan_deadline > 12000 ? scan_deadline - 12000 : 0;
++  const u32 scan_ms = min_t(u64, bss_time > scan_start ? bss_time - scan_start : 0, 14000);
+   list_for_each_entry(entry, &rdev->bss_list, list) {
+     if (bss_count == UI_BSS_MAX) break;
+     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
+@@ -54,7 +61,7 @@ static void scan_snapshot(struct net_device *dev) {
+     out->freq_mhz = entry->pub.channel->center_freq;
+     out->signal_dbm = rdev->wiphy.signal_type == CFG80211_SIGNAL_TYPE_MBM ? entry->pub.signal / 100 : entry->pub.signal;
+     out->caps = entry->pub.capability; out->beacon_int = entry->pub.beacon_interval;
+-    out->age_ms = jiffies_to_msecs(jiffies - entry->ts);
++    out->age_ms = jiffies_to_msecs(jiffies - entry->ts); if (out->age_ms <= scan_ms) out->age_ms = 0;
+     out->ie_len = min_t(size_t, ies->len, sizeof(out->ie)); memcpy(out->ie, ies->data, out->ie_len);
+     const struct element *ssid = cfg80211_find_elem(WLAN_EID_SSID, ies->data, ies->len);
+     if (ssid && ssid->datalen <= 32) { out->ssid_len = ssid->datalen; memcpy(out->ssid, ssid->data, ssid->datalen); }
+@@ -190,14 +197,19 @@ int nw_mainline_init(void) {
    const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event }; nw_cfg80211_observe(&callbacks);
    return 0;
  }
@@ -69,7 +92,17 @@ index b086bc0..0d3d44b 100644
      scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
    } else scan_ack_pending = true;
    lx_shared_spin_unlock(&boundary_lock); return 0;
-@@ -339,19 +346,22 @@ void nw_mainline_run(void) {
+@@ -242,7 +254,8 @@ int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned coun
+ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
+   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
+   int result = index < 0 || (unsigned)index >= bss_count ? -ENOENT : 0;
+-  if (!result) *out = bsses[index]; lx_shared_spin_unlock(&boundary_lock); return result;
++  if (!result) { *out = bsses[index]; out->age_ms += (u32)(lx_now_ms() - bss_time); }   /* the age now, not at the scan */
++  lx_shared_spin_unlock(&boundary_lock); return result;
+ }
+ void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
+ void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
+@@ -339,19 +352,22 @@ void nw_mainline_run(void) {
        lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
      }
    }
@@ -95,7 +128,7 @@ index b086bc0..0d3d44b 100644
      int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
      if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
        result = nw_cfg80211_begin_attempt();
-@@ -365,8 +375,13 @@ void nw_mainline_run(void) {
+@@ -365,8 +381,13 @@ void nw_mainline_run(void) {
      } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
        result = nw_cfg80211_begin_attempt();
        if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);

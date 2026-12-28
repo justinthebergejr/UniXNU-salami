@@ -1,0 +1,50 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b1cdad1..bb66a5b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8726,9 +8726,16 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
+ 	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
+ 	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++	/* salami: sheng-bt-audio=1 leaves the system's plug-ins alone, so audiomxd loads the stock BTAudioHALPlugin that our directory
++	 * disables. Sound does not need the directory: sheng-audio-hal=3 plays through kernel IOAudio2 devices. */
++	uint32_t salami_bt_audio = 0;
++	PE_parse_boot_argn("sheng-bt-audio", &salami_bt_audio, sizeof(salami_bt_audio));
++	if (salami_bt_audio != 1) {
+ 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+ 	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
+ 	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	}
++	printf("salami: audio plug-in overlay %s\n", salami_bt_audio == 1 ? "off, stock Bluetooth audio plug-in" : "on");
+ 	/* aston: configd's InterfaceNamer plugin with short wait timeouts (UniXNU-aston scripts/aston-runtime-overlays.py). This kernel
+ 	 * has no IONetworkStack, so the plugin published Plugin:InterfaceNamer only at its 300 s timeout, and Settings, which waits for
+ 	 * that key at launch, hung until then. The sealed _CodeSignature stays visible below the owner's Info.plist. */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index c3b6ac2..2b7f820 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -2220,7 +2220,14 @@ telemetry_gather(user_addr_t buffer __unused, uint32_t *length __unused, bool ma
+ 
+ #include <machine/machine_cpu.h>
+ 
+-TUNABLE(uint32_t, kern_feature_overrides, "validation_disables", 0);
++/*
++ * salami: this DEVELOPMENT kernel times every preemption-disabled and interrupts-masked section and reads the PMCs for it, only to
++ * emit trace events nobody records (both modes were already 1, trace). Off by default: KF_INTERRUPT_MASKED_DEBUG_OVRD,
++ * KF_SCHED_HYGIENE_DEBUG_PMC_OVRD and KF_PREEMPTION_DISABLED_DEBUG_OVRD. Assertions and panics stay. validation_disables=0 on the
++ * boot line (not the built-in arguments, which the static_if below cannot see) brings the timing back.
++ */
++#define SALAMI_VALIDATION_DISABLES 0x10440
++TUNABLE(uint32_t, kern_feature_overrides, "validation_disables", SALAMI_VALIDATION_DISABLES);
+ 
+ __startup_func
+ static void
+@@ -2261,7 +2268,7 @@ kern_feature_override_apply(const char *args)
+ 	 * Compute the value of kern_feature_override like it will look like
+ 	 * after kern_feature_override_init().
+ 	 */
+-	kf_ovrd = static_if_boot_arg_uint64(args, "validation_disables", 0);
++	kf_ovrd = static_if_boot_arg_uint64(args, "validation_disables", SALAMI_VALIDATION_DISABLES);
+ 	if (static_if_boot_arg_uint64(args, "serverperfmode", 0)) {
+ 		kf_ovrd |= KF_SERVER_PERF_MODE_OVRD;
+ 	}

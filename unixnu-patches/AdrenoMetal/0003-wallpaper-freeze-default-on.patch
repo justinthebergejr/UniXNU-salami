@@ -1,23 +1,88 @@
---- a/NativeBridgeMetalFrontend.mm	2026-12-15 20:01:44
-+++ b/NativeBridgeMetalFrontend.mm	2026-12-15 20:01:44
-@@ -1856,8 +1856,18 @@
- // commands stay committed but unscheduled. PosterBoard is the manager, not a renderer.
- static bool freezeWallpaperOn() {
-  static const bool enabled=[] {
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b5b6333..de1adc9 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1852,14 +1852,30 @@ - (void)watchTexture:(NBTexture *)texture;
+ @property(nonatomic,strong) NSMutableArray<NSString *> *dumpLog;   // its passes and first draws, as encoded (NBEncoder dumpDraw:)
+ - (void)refuse:(NSString *)what;
+ @end
+-// Diagnostic isolation: a completed wallpaper output remains visible while later
+-// commands stay committed but unscheduled. PosterBoard is the manager, not a renderer.
+-static bool freezeWallpaperOn() {
+- static const bool enabled=[] {
 -  const char *value=getenv("NATIVE_METAL_FREEZE_WALLPAPER"),*name=getprogname();
 -  return value && !strcmp(value,"1") && name && strstr(name,"Poster") && strcmp(name,"PosterBoard");
++// What a poster-rendering extension (MercuryPosterExtension; never PosterBoard, the manager) may draw: 0 = everything, 1 = freeze: a
++// completed wallpaper output remains visible while later commands stay committed but unscheduled, 2 = pace: large outputs at most 30
++// times a second. salami's default is 2. Freezing (the default from 2026-12-15 to 12-28, against posters that drew without pause and
++// ballooned memory) hung the lock screen's Customize: the editor waits in waitUntilScheduled for a frame that never goes, and iOS ends
++// it after 10 s (scene-create watchdog, 2026-12-28). A paced frame always completes, so no waiter hangs.
++// NATIVE_METAL_FREEZE_WALLPAPER=0/1/2 overrides (wallpaper-freeze=1 on the boot line sets 1); sheng-no-freeze-wallpaper is 0.
++static int wallpaperMode() {
++ static const int mode=[] {
 +  const char *name=getprogname();
-+  // Only ever a poster-rendering extension (MercuryPosterExtension), never PosterBoard itself.
-+  if(!name || !strstr(name,"Poster") || !strcmp(name,"PosterBoard")) return false;
-+  // Explicit override for the host freeze test and for debugging (NATIVE_METAL_FREEZE_WALLPAPER=0/1).
-+  if(const char *value=getenv("NATIVE_METAL_FREEZE_WALLPAPER")) return !strcmp(value,"1");
-+  // salami default: freeze on. The default HEIC wallpaper has no hardware HEVC decoder on this board, so PosterBoard
-+  // keeps spawning poster renderers that draw continuously and balloon memory (every jetsam event on hardware is
-+  // MercuryPosterExtension, 2026-12-15 crash reports). Freezing parks each renderer after its first frame, so the
-+  // wallpaper is static and its memory stays bounded. sheng-no-freeze-wallpaper on the boot line opts back out.
++  if(!name || !strstr(name,"Poster") || !strcmp(name,"PosterBoard")) return 0;
++  if(const char *value=getenv("NATIVE_METAL_FREEZE_WALLPAPER")) return !strcmp(value,"1")?1:!strcmp(value,"2")?2:0;
 +  char bootargs[4096]={0}; size_t length=sizeof(bootargs)-1;
-+  if(sysctlbyname("kern.bootargs",bootargs,&length,nullptr,0)==0 && strstr(bootargs,"sheng-no-freeze-wallpaper")) return false;
-+  return true;
++  if(sysctlbyname("kern.bootargs",bootargs,&length,nullptr,0)==0 && strstr(bootargs,"sheng-no-freeze-wallpaper")) return 0;
++  return 2;
   }();
-  return enabled;
+- return enabled;
++ return mode;
++}
++static bool freezeWallpaperOn() { return wallpaperMode()==1; }
++// Mode 2: the encoding thread sleeps until the next 1/30 s slot. The first frame, and one after a pause, go at once.
++static void paceWallpaper() {
++ static std::mutex lock;static uint64_t next;
++ uint64_t now,slot;
++ {std::lock_guard<std::mutex> guard(lock);now=nowUs();slot=next>now?next:now;next=slot+33333;}
++ if(slot>now)usleep((useconds_t)(slot-now));
  }
+ // Serializes admission with the completion transition. Recursive because an empty
+ // or immediately completed runtime commit may deliver its callback on this thread.
+@@ -3035,7 +3051,7 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+    rec.d=(uint32_t)a.texture.pixelFormat;rec.tid=(uint32_t)texture.width;rec.cpu0=texture.height;
+    rec.cpu1=texture.surface?IOSurfaceGetID(texture.surface):0;rec.tid2=(uint32_t)a.texture.sampleCount;tracePush(rec);
+   }
+-  if(freezeWallpaperOn() && attachmentIndex<8) {
++  if(wallpaperMode() && attachmentIndex<8) {
+    auto output=[&](NBTexture *written) {
+     if(written.surface && written.width*written.height>=2000000 &&
+        (!self.wallpaperOutput || written.width*written.height>self.wallpaperOutput.width*self.wallpaperOutput.height))
+@@ -3195,6 +3211,7 @@ - (void)commit {
+ - (void)submit {
+  DetailCommandScope commandScope(traceNumber);
+  frontStage(traceNumber,self.commitIndex,3);
++ if(wallpaperMode()==2 && self.wallpaperOutput && encodedWork.draws)paceWallpaper();
+  std::unique_lock<std::recursive_mutex> wallpaperLock(gWallpaperLock,std::defer_lock);
+  if(freezeWallpaperOn()) {
+   wallpaperLock.lock();
+diff --git a/bridge/wallpaper_freeze_host.mm b/bridge/wallpaper_freeze_host.mm
+index 3a3f36e..3830cb9 100644
+--- a/bridge/wallpaper_freeze_host.mm
++++ b/bridge/wallpaper_freeze_host.mm
+@@ -26,6 +26,7 @@ static bool finish(id<MTLCommandBuffer> cb) {
+ int main(int argc,char **argv) {@autoreleasepool {
+  CHECK(argc==4);const bool freeze=!strcmp(argv[3],"freeze");
+  if(!strcmp(argv[3],"absent"))unsetenv("NATIVE_METAL_FREEZE_WALLPAPER");
++ else if(!strcmp(argv[3],"paced"))setenv("NATIVE_METAL_FREEZE_WALLPAPER","2",1);
+  else setenv("NATIVE_METAL_FREEZE_WALLPAPER",strcmp(argv[3],"disabled")?"1":"0",1);
+  id<MTLDevice> dev=native_bridge_metal_open(argv[1],argv[2],0,nullptr);CHECK(dev);
+  id<MTLCommandQueue> queue=[dev newCommandQueueWithMaxCommandBufferCount:8];CHECK(queue);
+@@ -85,6 +86,16 @@ int main(int argc,char **argv) {@autoreleasepool {
+   CHECK(scheduled==1 && completed==1 && pixels[0]==0xff00ff00u && pixels[2048*512+1024]==0xff00ff00u);
+  } else {
+   CHECK(finish(draw(target,redBuffer)));CHECK(pixels[0]==0xff0000ffu);
++  // A waiter on a later frame returns (the lock screen editor's waitUntilScheduled), paced to 30 a second where that is on.
++  const bool paced=!strcmp(argv[1+2],"paced") || !strcmp(argv[3],"absent");
++  const auto began=CFAbsoluteTimeGetCurrent();
++  for(unsigned i=0;i<10;++i) {
++   auto cb=draw(target,i&1?redBuffer:greenBuffer);
++   [cb addCompletedHandler:^(id<MTLCommandBuffer>){++*c;}];
++   [cb commit];[cb waitUntilScheduled];[cb waitUntilCompleted];CHECK(cb.status==MTLCommandBufferStatusCompleted);
++  }
++  const double took=CFAbsoluteTimeGetCurrent()-began;
++  if(paced)CHECK(took>=0.29);else CHECK(took<0.29);
+  }
+  CFRelease(output);
+  std::printf("PASS: %s first-frame pixels, genuine callbacks, pending submissions and process scope\n",argv[3]);

@@ -22,6 +22,16 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
 
+// The flashlight (FuxiFlashProbe.cpp, sheng-flash): iOS shows its own button only with a camera, so holding both volume buttons for
+// 0.6 s and letting go turns it on (step 2 of 4, 55 mA per LED) or off.
+extern "C" void fuxi_flash_probe(void) __attribute__((weak_import));
+extern "C" int qcom_pmic_flash_get_torch_on(void) __attribute__((weak_import));
+extern "C" int qcom_pmic_flash_set_torch_step(uint32_t step) __attribute__((weak_import));
+extern "C" int qcom_pmic_flash_off(void) __attribute__((weak_import));
+extern "C" void fuxi_haptics_probe(void);
+extern "C" int fuxi_haptics_tap(uint32_t strength_milli);
+extern "C" void salami_slider_probe(void);
+
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
 constexpr uint32_t kPonPpid = 0x013, kGpioPpid = 0x18d;
@@ -42,6 +52,7 @@ void (*volatile gSink)(void *, uint32_t);
 void *volatile gSinkContext;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
+    if (w.va) return true;   // setup() again
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
     w.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
@@ -49,7 +60,10 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     return w.va != nullptr;
 }
 volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * (uint32_t)apid + reg) / 4;}
-void fail(int step, int error) {native_buttons_stats[8] = error; native_buttons_stats[0] = -step;}
+void fail(int step, int error) {
+    native_buttons_stats[8] = error; native_buttons_stats[0] = -step;
+    printf("[buttons] setup stopped at step %d (%#x)\n", step, error);
+}
 
 // The APID that serves ppid with its interrupts owned by this EE, as the mainline driver chooses it; -1 when there is none.
 int findApid(uint32_t ppid) {
@@ -176,15 +190,37 @@ bool setup() {
     return true;
 }
 
+void flashlight(uint32_t mask) {
+    constexpr uint32_t kBoth = kReportVolumeUp | kReportVolumeDown;
+    static uint64_t since;
+    if (mask == kBoth) {if (!since) since = mach_absolute_time(); return;}
+    if (!since) return;
+    uint64_t held = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - since, &held);
+    since = 0;
+    if (held < 600000000ull || (mask & kReportPower) || !&qcom_pmic_flash_get_torch_on) return;
+    if (qcom_pmic_flash_get_torch_on()) qcom_pmic_flash_off(); else qcom_pmic_flash_set_torch_step(2);
+    fuxi_haptics_tap(500);
+}
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-buttons");
-    if (!setup()) return;
+    // Once (2026-12-28) setup failed at boot without a word, and the light, the motor and the slider, started after it, stayed off with
+    // the keys. So it is tried again, and the others start whatever comes of it: they have their own checks.
+    bool ready = setup();
+    for (unsigned tries = 1; !ready && tries < 10; ++tries) {IOSleep(500); ready = setup();}
+    printf("[buttons] %s, power apid %d volume apid %d\n", ready ? "ready" : "off", gPon, gGpio);
+    if (&fuxi_flash_probe) fuxi_flash_probe();
+    fuxi_haptics_probe();
+    salami_slider_probe();
+    if (!ready) return;
     uint32_t seen = gEvents, last = 0;
     for (;;) {
         const uint32_t mask = pressed();
         if (mask != last) {
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
+            flashlight(mask);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }

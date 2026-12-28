@@ -1,0 +1,153 @@
+diff --git a/scripts/appsync/BacklightMode.m b/scripts/appsync/BacklightMode.m
+index fd6a80e..b0721f1 100644
+--- a/scripts/appsync/BacklightMode.m
++++ b/scripts/appsync/BacklightMode.m
+@@ -7,6 +7,7 @@
+ #import <dlfcn.h>
+ #import <stdlib.h>
+ #import <string.h>
++#import <sys/sysctl.h>
+ 
+ static BOOL (*originalInit)(id, SEL, long long);
+ 
+@@ -14,10 +15,57 @@ static BOOL initBLControl(id self, SEL command, long long mode) {
+     return originalInit(self, command, mode == 3 ? 1 : mode);
+ }
+ 
++// Screen on and off set the brightness factor with a fade, and CoreBrightness's fades never advance on this board (2026-12-28: the wake
++// logged "0.000000 -> 1.000000 t: 0.185000" and no brightness request followed, so the panel stayed at 0). backboardd's own request without
++// a fade, DisplayBrightnessFactor, takes the same number and is the one it uses at startup. backlight-fade=1 on the boot line keeps the fade.
++static void (*originalSet)(id, SEL, id, id);
++
++static void setProperty(id self, SEL command, id value, id key) {
++    if ([key isKindOfClass:[NSString class]] && [key isEqualToString:@"DisplayBrightnessFactorWithFade"]) {
++        NSLog(@"[UniXNU backlight] factor %@ without a fade", value);
++        key = @"DisplayBrightnessFactor";
++    }
++    originalSet(self, command, value, key);
++}
++
++static BOOL keepsFade(void) {
++    char line[4096] = "";
++    size_t size = sizeof(line) - 1;
++#ifdef AS_HOST_TEST
++    const char *forced = getenv("AS_BOOT_LINE");
++    if (forced) strlcpy(line, forced, sizeof(line));
++#else
++    if (sysctlbyname("kern.bootargs", line, &size, NULL, 0)) return NO;
++#endif
++    (void)size;
++    for (char *rest = line, *word; (word = strsep(&rest, " "));)
++        if (!strcmp(word, "backlight-fade=1")) return YES;
++    return NO;
++}
++
++static void replaceFade(void) {
++    if (keepsFade()) return;
++    Method method = class_getInstanceMethod(objc_getClass("BrightnessSystem"), sel_registerName("setProperty:forKey:"));
++    char value[16] = "", key[16] = "";
++    if (method) {
++        method_getArgumentType(method, 2, value, sizeof(value));
++        method_getArgumentType(method, 3, key, sizeof(key));
++    }
++    if (!method || method_getNumberOfArguments(method) != 4 || value[0] != '@' || key[0] != '@') {
++        NSLog(@"[UniXNU backlight] setProperty:forKey: ABI mismatch; screen on and off keep the fade");
++        return;
++    }
++    originalSet = (void *)method_setImplementation(method, (IMP)setProperty);
++    NSLog(@"[UniXNU backlight] screen on and off without a fade");
++}
++
+ __attribute__((constructor)) static void start(void) {
+     if (strcmp(getprogname(), "backboardd")) return;
+     @autoreleasepool {
++#ifndef AS_HOST_TEST
+         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
++#endif
++        replaceFade();
+         Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
+         char type[16] = "";
+         if (method) method_getArgumentType(method, 2, type, sizeof(type));
+diff --git a/scripts/appsync/test.py b/scripts/appsync/test.py
+index b3fc631..241c118 100644
+--- a/scripts/appsync/test.py
++++ b/scripts/appsync/test.py
+@@ -83,6 +83,19 @@ def runtime_tests(work):
+             build.run(binary, dylib, path, scope)
+ 
+ 
++def backlight_tests(work):
++    dylib = work / 'Backlight.dylib'
++    flags = ['-fobjc-arc', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation', '-fsanitize=address,undefined']
++    build.run('xcrun', 'clang', *flags, '-DAS_HOST_TEST=1', '-dynamiclib', ROOT / 'BacklightMode.m', '-o', dylib)
++    for process, line, key, mode in (('backboardd', '', 'DisplayBrightnessFactor', '1'),
++                                     ('backboardd', 'a=1 backlight-fade=1 b', 'DisplayBrightnessFactorWithFade', '1'),
++                                     ('backboardd', 'xbacklight-fade=1', 'DisplayBrightnessFactor', '1'),
++                                     ('SpringBoard', '', 'DisplayBrightnessFactorWithFade', '3')):
++        binary = work / process
++        build.run('xcrun', 'clang', *flags, ROOT / 'test-backlight.m', '-o', binary)
++        build.run('env', 'AS_BOOT_LINE=' + line, binary, dylib, key, mode)
++
++
+ def trust_tests(work, device):
+     # Extract the complete new source file from the actual ordered kernel patch.
+     patch = (device / 'patches/xnu-12377/sheng-appsync-user-trust.patch').read_text()
+@@ -295,6 +308,7 @@ if __name__ == '__main__':
+         raise SystemExit(1)
+     with tempfile.TemporaryDirectory(prefix='appsync-runtime-') as td:
+         runtime_tests(Path(td))
++        backlight_tests(Path(td))
+         trust_tests(Path(td), args.device.resolve())
+         if args.signing:
+             signing_tests(Path(td))
+diff --git a/scripts/appsync/test-backlight.m b/scripts/appsync/test-backlight.m
+new file mode 100644
+index 0000000..b4f8bd1
+--- /dev/null
++++ b/scripts/appsync/test-backlight.m
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// BacklightMode.m against stand-ins for CoreBrightness's classes: run as "backboardd" (hooked) or another name (left alone).
++//   test-backlight AppSync.dylib <expected key for a screen on request> <expected control mode>
++#import <Foundation/Foundation.h>
++#import <dlfcn.h>
++#import <stdio.h>
++#import <stdlib.h>
++
++static NSString *lastKey;
++static id lastValue;
++static long long lastMode;
++
++@interface BrightnessSystem : NSObject
++@end
++@implementation BrightnessSystem
++- (void)setProperty:(id)value forKey:(id)key { lastValue = value; lastKey = key; }
++@end
++@interface BrightnessSystemInternal : NSObject
++@end
++@implementation BrightnessSystemInternal
++- (BOOL)initBLControl:(long long)mode { lastMode = mode; return YES; }
++@end
++
++#define EXPECT(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        EXPECT(argc == 4 && dlopen(argv[1], RTLD_NOW));
++        BrightnessSystem *system = [BrightnessSystem new];
++        for (NSNumber *factor in @[@0, @1, @0.5]) {
++            [system setProperty:factor forKey:@"DisplayBrightnessFactorWithFade"];
++            EXPECT([lastKey isEqualToString:@(argv[2])] && [lastValue isEqual:factor]);
++        }
++        for (NSString *key in @[@"DisplayBrightnessFadePeriod", @"DisplayBrightness", @"DisplayBrightnessFactor", @"FreezeBrightness"]) {
++            [system setProperty:@2 forKey:key];
++            EXPECT([lastKey isEqualToString:key] && [lastValue isEqual:@2]);
++        }
++        [system setProperty:nil forKey:nil];
++        EXPECT(!lastKey && !lastValue);
++        BrightnessSystemInternal *internal = [BrightnessSystemInternal new];
++        EXPECT([internal initBLControl:3] && lastMode == atoll(argv[3]));
++        EXPECT([internal initBLControl:2] && lastMode == 2);
++    }
++    return 0;
++}

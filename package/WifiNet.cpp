@@ -36,6 +36,7 @@ extern "C" {
 #include <stdarg.h>
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
+#include "WifiSignal.h"
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
@@ -46,6 +47,7 @@ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends
 
 // (the header declares it without C linkage; the symbol is the C one)
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+extern "C" uint64_t mach_continuous_time(void);
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
 extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
 
@@ -64,7 +66,7 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254, kEventFilter = 564,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
@@ -82,11 +84,14 @@ static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, 
 
 struct channel { uint32_t version, channel, flags; };
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
-struct scan_result {                                                                              // 1164 bytes
+// 2280 bytes, read by IO80211's __addScanResultToList (iOS 27.0 24A5380h and macOS 27.0 disassembly agree): TIMESTAMP at 0x8d0 is what
+// CoreWiFi's age comes from, AGE at 0x84 is not. The first 1164 bytes are what this driver used to fill.
+struct scan_result {
   uint32_t version; channel ch; uint16_t noise_known; int16_t noise, snr, rssi; uint16_t beacon_interval, capability; uint8_t bssid[6];
   uint8_t rate_count, unused0; uint32_t rates[15]; uint8_t ssid_length, ssid[32], unused1[3]; uint32_t age_ms; uint8_t flags, unused2;
-  uint16_t elements_length; uint8_t elements[1024];
+  uint16_t elements_length; uint8_t elements[2048], unused3[68]; uint64_t timestamp_ns; uint8_t unused4[16];
 };
+constexpr size_t kScanResultOld = 1164;
 struct assoc_parameters {
   uint32_t ssid_length; uint8_t ssid[32]; uint8_t bssid[6], unused[2];
   uint32_t key_version, key_length, key_cipher; uint16_t key_flags, key_index; uint8_t key[64];
@@ -102,7 +107,7 @@ struct assoc_request27 {                                                        
   assoc_parameters network; uint8_t rest[0x290 - 0x8c];
 };
 struct link_event { uint8_t down, unused0[3]; int32_t rssi; uint16_t snr, noise; uint8_t unused1[4]; uint8_t involuntary, unused2[3]; uint32_t reason, subreason; uint8_t unused3[4]; };
-static_assert(sizeof(scan_result) == 1164 && __builtin_offsetof(scan_result, ssid_length) == 0x60 && __builtin_offsetof(scan_result, age_ms) == 0x84 &&
+static_assert(sizeof(scan_result) == 2280 && __builtin_offsetof(scan_result, timestamp_ns) == 0x8d0 && __builtin_offsetof(scan_result, ssid_length) == 0x60 && __builtin_offsetof(scan_result, age_ms) == 0x84 &&
               __builtin_offsetof(scan_result, elements) == 0x8c, "scan result layout");
 static_assert(sizeof(assoc_parameters) == 0x7c && __builtin_offsetof(assoc_parameters, key) == 0x3c &&
               __builtin_offsetof(assoc_parameters, key_length) == 0x30 &&
@@ -111,6 +116,7 @@ static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request, 
 static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
+static_assert(sizeof(wifi_rssi_bounds) == 16 && sizeof(wifi_event_filter) == 33, "auto-join request layouts (24A446: len 16 and 33 in the kernel log)");
 
 ifnet_t gIf;
 uint8_t gMac[6];
@@ -161,9 +167,13 @@ void post_link(bool up) {
   sheng_kev_post(&msg);
 }
 
+uint32_t gJoinFix;            // sheng-wifi-join: WifiSignal.h
+volatile int32_t gLastDbm;    // the last measured signal of the station, 0 before one
 void post_link_down(bool involuntary, int reason) {
   post_link(false);
-  link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
+  link_event ev{}; ev.down = 1; ev.involuntary = involuntary;
+  if (gJoinFix) { ev.rssi = gLastDbm < 0 ? gLastDbm : WIFI_NOISE_DBM; ev.noise = static_cast<uint16_t>(WIFI_NOISE_DBM); ev.snr = wifi_snr(ev.rssi); }
+  ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
   post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
 }
@@ -228,6 +238,12 @@ void on_scan_done() {
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+// What the last scan heard of one access point, 0 if nothing.
+int32_t scanned_dbm(const uint8_t *bssid) {
+  nw_bss_info b; const int count = nw_wifi_bss_count();
+  for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, bssid, 6)) return b.signal_dbm;
+  return 0;
+}
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -246,6 +262,7 @@ void on_connect_done(int result) {
     post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
     nw_wifi_status st; nw_wifi_status_get(&st);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
+    if (gJoinFix) { gLastDbm = wifi_signal(st.signal_dbm, scanned_dbm(st.bssid), 0); ev.rssi = gLastDbm; ev.snr = wifi_snr(ev.rssi); }
     post_event(kEvLinkChanged, &ev, sizeof ev);
   }
 }
@@ -256,6 +273,7 @@ void on_link_lost(int reason) {
 }
 void on_link_update(const nw_wifi_status *status) {
   if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
+  gLastDbm = status->signal_dbm;
   link_event event{}; event.rssi = status->signal_dbm;
   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
   post_event(kEvLinkChanged, &event, sizeof event);
@@ -424,13 +442,15 @@ unsigned scan_channels(const scan_request_head &rq, uint32_t mhz[NW_SCAN_MAX_CHA
   for (unsigned i = 0; i < rq.count; i++) if (rq.list[i].version != 1 || !(mhz[i] = channel_mhz(rq.list[i]))) return 0;
   return rq.count;
 }
+uint64_t continuous_ns() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns; }
+size_t scan_result_bytes() { return gJoinFix ? sizeof(scan_result) : kScanResultOld; }
 void fill_result(scan_result &r, const nw_bss_info &b) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
   r.beacon_interval = b.beacon_int; r.capability = b.caps; memcpy(r.bssid, b.bssid, 6); r.ssid_length = b.ssid_len; memcpy(r.ssid, b.ssid, 32);
-  // salami (syslog 2026-12-04): the module's ages were ~150 s on results the daemon had just been handed (its own scan cache kept
-  // them), so its auto-join dropped every network by maxAge ("All scan results are filtered out") and never rejoined, while a join from
-  // Settings worked. A record handed out is from the newest scan: age 0, and the daemon ages its cached copy itself.
-  r.age_ms = 0; (void)b.age_ms; r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
+  // salami (syslog 2026-12-28): with no timestamp every network's age was the uptime to the millisecond ("age=123275ms" at 123.275 s), so
+  // auto-join dropped them all by maxAge ("All scan results are filtered out") and never rejoined, while a join from Settings worked.
+  if (gJoinFix) { r.age_ms = b.age_ms; r.timestamp_ns = wifi_heard_at(continuous_ns(), b.age_ms); }
+  r.elements_length = b.ie_len > sizeof r.elements ? sizeof r.elements : b.ie_len; memcpy(r.elements, b.ie, r.elements_length);
   r.rate_count = 0;
 }
 int copy_out(const apple80211req &rq, const void *src, size_t size) {
@@ -560,6 +580,7 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+    case kEventFilter: { if (!gJoinFix) return EOPNOTSUPP; wifi_event_filter f; if (rq.req_len != sizeof f) return EINVAL; return copy_in(rq, &f, sizeof f) ? EFAULT : 0; }
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
@@ -578,9 +599,11 @@ int apple80211(bool set, apple80211req &rq) {
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
+  case kRssiBounds: { if (!gJoinFix) return EOPNOTSUPP; const wifi_rssi_bounds b = wifi_bounds(); return copy_out(rq, &b, sizeof b); }
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
-    const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+    const int32_t dbm = gJoinFix ? wifi_signal(st.signal_dbm, scanned_dbm(st.bssid), gLastDbm) : static_cast<int32_t>(st.signal_dbm);
+    const uint32_t v = static_cast<uint32_t>(type == kRssi ? dbm : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
@@ -606,14 +629,16 @@ int apple80211(bool set, apple80211req &rq) {
     if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
     gScanCursor++; fill_result(out.res, b);
     if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
-    return copy_out(rq, &out.res, sizeof out.res); }
+    return copy_out(rq, &out.res, scan_result_bytes()); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       fill_result(out.res, b); out.res.rssi = st.signal_dbm;
       out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? st.signal_dbm + 95 : 0;
-      return copy_out(rq, &out.res, sizeof out.res);
+      if (gJoinFix) { const int32_t dbm = wifi_signal(st.signal_dbm, b.signal_dbm, gLastDbm); out.res.rssi = static_cast<int16_t>(dbm); out.res.snr = static_cast<int16_t>(wifi_snr(dbm));
+        out.res.age_ms = 0; out.res.timestamp_ns = continuous_ns(); }   // the signal is of now
+      return copy_out(rq, &out.res, scan_result_bytes());
     }
     return ENOENT; }
   default: return EOPNOTSUPP;
@@ -877,6 +902,9 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   gScanFix = 1; PE_parse_boot_argn("sheng-wifi-scan", &gScanFix, sizeof gScanFix);
+  // sheng-wifi-join=1 (built in): no 0 dBm readings, and the signal bounds and event filter wifid asks for (WifiSignal.h).
+  if (!PE_parse_boot_argn("sheng-wifi-join", &gJoinFix, sizeof gJoinFix)) gJoinFix = 0;
+  log(6, "wifi-net: auto-join fixes %s (sheng-wifi-join)", gJoinFix ? "on" : "off");
   nw_wifi_scan_config(gScanFix ? NW_SCAN_DEADLINE_FRESH : 0);
   log(6, "wifi-net: scan fixes %s (sheng-wifi-scan)", gScanFix ? "on" : "off");
   nw_wifi_set_events(&gEvents);

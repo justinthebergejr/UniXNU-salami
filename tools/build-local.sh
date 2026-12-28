@@ -6,7 +6,7 @@
 #
 # Layout (siblings of this repository):
 #   ../UniXNU        your UniXNU checkout (main; used for the firmware). Its git objects back the worktree below.
-#   ../UniXNU-ci     a git worktree of it at the CI pin 00f47f6, where all six unixnu-patches apply.
+#   ../UniXNU-ci     a git worktree of it at the CI pin 00f47f6, where all unixnu-patches apply.
 #   ../Mu-Silicium   only Font.h of FrameBufferSerialPortLib is read here.
 # The IPSW extraction of ../UniXNU/out/ipsw is shared (symlink), so the OS images are not unpacked twice.
 #

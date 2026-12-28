@@ -1,0 +1,13 @@
+diff --git a/scripts/check-wallpaper-freeze-host.py b/scripts/check-wallpaper-freeze-host.py
+index 8e0d6a9..06e5617 100644
+--- a/scripts/check-wallpaper-freeze-host.py
++++ b/scripts/check-wallpaper-freeze-host.py
+@@ -21,7 +21,7 @@ subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fobjc-arc', '-O1', '-Wall',
+                 ROOT / 'build/adreno-metal-bridge/host/libadreno_metal_bridge.a',
+                 '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-o', exe], check=True)
+ for name, mode in [('MercuryPosterExtension', 'freeze'), ('MercuryPosterExtension', 'disabled'),
+-                   ('MercuryPosterExtension', 'absent'), ('backboardd', 'unaffected'), ('PosterBoard', 'unaffected')]:
++                   ('MercuryPosterExtension', 'paced'), ('MercuryPosterExtension', 'absent'), ('backboardd', 'unaffected'), ('PosterBoard', 'unaffected')]:
+     program = out / name
+     if program != exe and not program.exists():
+         program.symlink_to(exe)

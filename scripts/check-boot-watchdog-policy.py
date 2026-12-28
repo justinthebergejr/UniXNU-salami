@@ -24,6 +24,7 @@ static size_t k_strlcat(char *d,const char *s,size_t n){size_t dl=strnlen(d,n),s
 #define unlink k_unlink
 #define printf(...) ((void)0)
 #define stat64 stat
+static int clock_starts;
 typedef void *proc_t;
 struct mkdir_args {user_addr_t path;int mode;};
 struct open_args {user_addr_t path;int flags,mode;};
@@ -32,8 +33,8 @@ struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char input_jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
 static unsigned char written_data[3072];static size_t written_size;
-static int setup_arg,reset_arg,lite_arg,store_arg,unlink_error,unlinks;static char unlinked[2][128];
-static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"data-reset"))return 0;if(!strcmp(key,"sheng-store")){assert(n==4);memcpy(out,&store_arg,4);return store_arg!=0;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,input_jobs,200);return input_jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
+static int gallery_off,shortcuts_off;static int setup_arg,reset_arg,lite_arg,store_arg,unlink_error,unlinks;static char unlinked[2][128];
+static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"data-reset"))return 0;if(!strcmp(key,"sheng-shortcuts")){assert(n==4);if(!shortcuts_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-gallery")){assert(n==4);if(!gallery_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-store")){assert(n==4);memcpy(out,&store_arg,4);return store_arg!=0;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,input_jobs,200);return input_jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
 static int copyin(uintptr_t s,void *d,size_t n){++calls;memcpy(d,(void *)s,n);return 0;}
 static int k_unlink(proc_t p,struct unlink_args *a,int32_t *r){(void)p;(void)r;++calls;assert(unlinks<2);strcpy(unlinked[unlinks++],(char*)a->path);return unlink_error;}
@@ -47,11 +48,13 @@ static int sys_fstat64(proc_t p,struct fstat64_args *a,int32_t *r){(void)p;(void
 static int sys_close(proc_t p,struct close_args *a,int32_t *r){(void)p;(void)r;++calls;++closes;assert(a->fd==7||a->fd==8);return close_error;}
 '''
 main=r'''
+void salami_clock_start(void){++clock_starts;}
 static unsigned char scratch[4096];
 static void reset(void){enabled=1;memset(input_jobs,0,sizeof(input_jobs));calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=store_arg=unlink_error=unlinks=0;}
 static int run(void){return sheng_boot_watchdog_policy(NULL,(uintptr_t)scratch);}
 int main(void){
  reset();enabled=0;assert(!run()&&!calls);
+ assert(clock_starts==1);   /* the clock is set even when there is no job policy to write */
  reset();enabled=0;strcpy(input_jobs,"com.apple.identityservicesd,com.apple.locationd");assert(!run()&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/><key>com.apple.locationd</key><true/>")&&!strstr((char*)written_data,"watchdogd"));
  reset();strcpy(input_jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.locationd"));
  reset();strcpy(input_jobs,"bad<label");assert(run()==EINVAL&&!opens);
@@ -67,6 +70,11 @@ int main(void){
  reset();close_error=EIO;assert(run()==EIO&&closes==1&&opens==1);
  reset();marker_exists=1;assert(!run()&&opens==2&&closes==1);
  /* sheng-lite=1 adds the built-in jobs, with or without other options. */
+ /* siriactionsd stays enabled unless sheng-shortcuts=0; an explicit label still disables it. */
+ reset();lite_arg=1;assert(!run()&&!strstr((char*)written_data,"siriactionsd")&&strstr((char*)written_data,"com.apple.siriknowledged")&&!strstr((char*)written_data,"com.apple.duetexpertd"));
+ reset();lite_arg=1;gallery_off=1;assert(!run()&&strstr((char*)written_data,"com.apple.duetexpertd"));gallery_off=0;
+ reset();lite_arg=1;shortcuts_off=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.siriactionsd</key><true/>"));shortcuts_off=0;
+ reset();lite_arg=1;strcpy(input_jobs,"com.apple.siriactionsd");assert(!run()&&strstr((char*)written_data,"<key>com.apple.siriactionsd</key><true/>"));
  reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
  reset();lite_arg=1;strcpy(input_jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
  /* Compare the complete sch3 and sch4 policy bytes, including the default camera job. */

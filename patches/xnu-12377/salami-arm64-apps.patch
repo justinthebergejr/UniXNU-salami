@@ -1,0 +1,72 @@
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index 17a842c..cf1e180 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -562,6 +562,8 @@ fixupPage32(
+ /*
+  * Sign a pointer needed for fixups.
+  */
++extern uint32_t salami_arm64_apps;      /* vm_shared_region.c */
++
+ static kern_return_t
+ signPointer(
+ 	uint64_t         unsignedAddr,
+@@ -586,7 +588,7 @@ signPointer(
+ 	switch (key) {
+ 	case ptrauth_key_asia:
+ 	case ptrauth_key_asda:
+-		if (arm_user_jop_disabled()) {
++		if ((pager->dyld_a_key == 0 && salami_arm64_apps) || arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 09532fc..65a0ade 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -335,6 +335,18 @@ vm_shared_region_set(
+ 		(void *)VM_KERNEL_ADDRPERM(new_shared_region)));
+ }
+ 
++#if __has_feature(ptrauth_calls)
++/*
++ * salami: an arm64 (non-arm64e) app maps the arm64e shared region through its
++ * own pagers with key 0, which must leave its pointers unsigned: such a thread
++ * runs with the PAC keys off and would branch to the signed value (dyld's
++ * lldb_image_notifier, the first call of every App Store style app).
++ * ml_default_jop_pid() is nonzero, so arm64e processes are not affected.
++ * sheng-arm64-apps=0 signs for every process, as before.
++ */
++TUNABLE(uint32_t, salami_arm64_apps, "sheng-arm64-apps", 1);
++#endif /* __has_feature(ptrauth_calls) */
++
+ /*
+  * New arm64 shared regions match with an existing arm64e region.
+  * They just get a private non-authenticating pager.
+@@ -3335,7 +3347,7 @@ vm_shared_region_slide_page_v3(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (si->si_ptrauth && !arm_user_jop_disabled()) {
++			if ((jop_key != 0 || !salami_arm64_apps) && si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3554,7 +3566,7 @@ vm_shared_region_slide_page_v5(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (si->si_ptrauth && !arm_user_jop_disabled()) {
++			if ((jop_key != 0 || !salami_arm64_apps) && si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3644,7 +3656,7 @@ vm_shared_region_slide_part_v5(
+ 					uintptr_t pageOffset = rebaseLocation - page_content;
+ 					discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 				}
+-				if (si->si_ptrauth && !arm_user_jop_disabled()) {
++				if ((jop_key != 0 || !salami_arm64_apps) && si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 					pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */

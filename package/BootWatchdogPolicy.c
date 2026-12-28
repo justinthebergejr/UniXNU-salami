@@ -53,8 +53,17 @@ static const char lite_jobs[]=
 // sheng-gpu-dcvs-min=4 (401 MHz floor instead of 220) and sheng-gpu-dcvs-boost-ms=1000 (the top level for 1 s after a touch, the
 // reference board's value, so a fling's momentum is drawn fast too): salami drew about 17 frames a second under a finger (diag 2026-12-04).
 // sheng-backlight=2: panel brightness by DCS 0x51 through DSI0 (AstonPanel.cpp, salami's AMB670YF07 levels).
+// sheng-wifi-join=1: the signal values and requests wifid's auto-join needs (WifiSignal.h).
+// sheng-audio-hal=3: iOS's own sound through kernel IOAudio2Devices (NativeIOA2Audio, AudioProbe.cpp), 12 dB down; 0 = off.
+// On by default in their drivers: sheng-slider, sheng-haptics, sheng-flash, sheng-keep-os, sheng-icons=3 (0, or 1 for the icons = off).
+// sheng-ui-haptics (default 1): SpringBoard's own taps. sheng-arm64-apps (default 1): normal arm64 apps (salami-arm64-apps.patch).
+// sheng-cpufreq-pfloor-pct=50, -hispeed-pct=100: the reference board's governor (CpuFreqProbe.cpp), with its default 1 s touch boost
+// and frame floor since board.toml no longer shortens them: SpringBoard stalled 0.2 to 0.5 s at a time (phone log 2026-12-28).
+// sheng-rtc=1: the wall time at boot from the PMK8550 counter and the offset saved on Data (SalamiClock.c).
 // appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
-char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-audio=17 sheng-audio-tfa=1 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-wifi-join=1 sheng-audio=17 sheng-audio-tfa=1 sheng-audio-hal=3 sheng-rtc=1 sheng-cpufreq-pfloor-pct=50 sheng-cpufreq-hispeed-pct=100 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+// salami-safe=1 (boot menu "without the new features"): these come before the line above (salami-safe-args.patch).
+char PE_safe_boot_args[]="sheng-audio-hal=0 sheng-audio-lag=1440 sheng-haptics=0 sheng-slider=0 sheng-flash=0 sheng-keep-os=0 sheng-icons=1 sheng-shortcuts=0 sheng-ui-haptics=0 sheng-arm64-apps=0 sheng-gallery=0 sheng-cpufreq-boost-ms=300 sheng-cpufreq-frame-ms=0 sheng-cpufreq-pfloor-pct=0 sheng-cpufreq-hispeed-pct=60";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
@@ -75,6 +84,14 @@ static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
  return 0;
 }
 
+// sheng-shortcuts (default 1; 0 = off as before): keep siriactionsd, the owner of com.apple.siri.VoiceShortcuts.xpc. Without it every
+// control that opens an app (Camera, Calculator, Apple TV Remote) dies in WidgetKit, "Can't create CHSIntentReference from
+// LaunchAppIntent" (syslog and 53 crash reports, 2026-12-28), so Control Center and the lock screen have no picture for its button.
+static int shortcuts_on;
+// sheng-gallery (default 1; 0 = off as before): keep duetexpertd ("Proactive"), which gives PosterBoard the gallery of the lock screen's
+// add button. Without it the gallery configuration is nil and the page loads forever (phone log 2026-12-28).
+static int gallery_on;
+
 // One comma-separated label at *c into the policy as a disabled key; advances *c past it.
 static int append_job(const char **cursor,int store_test) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
@@ -85,6 +102,14 @@ static int append_job(const char **cursor,int store_test) {
   for(unsigned i=0;i<sizeof(stock_store_jobs)/sizeof(stock_store_jobs[0]);++i)
    if(length==strlen(stock_store_jobs[i])&&!memcmp(c,stock_store_jobs[i],length))return 0;
  }
+ if(shortcuts_on) {
+  static const char shortcuts_job[]="com.apple.siriactionsd";
+  if(length==sizeof(shortcuts_job)-1&&!memcmp(c,shortcuts_job,length))return 0;
+ }
+ if(gallery_on) {
+  static const char gallery_job[]="com.apple.duetexpertd";
+  if(length==sizeof(gallery_job)-1&&!memcmp(c,gallery_job,length))return 0;
+ }
  if(e>c) {
   if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
   size_t at=strlen(policy);if(at+length+1>=sizeof(policy))return EINVAL;
@@ -94,6 +119,7 @@ static int append_job(const char **cursor,int store_test) {
  return 0;
 }
 
+extern void salami_clock_start(void) __attribute__((weak_import));
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -115,11 +141,18 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
+ // The wall time from the PMIC before any process reads it (SalamiClock.c, sheng-rtc=1). It never fails the boot.
+ if(&salami_clock_start)salami_clock_start();
  if(!enabled && !jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
  // The store menu restores the two stock jobs. Explicit disable labels still take precedence.
+ int shortcuts=1;PE_parse_boot_argn("sheng-shortcuts",&shortcuts,sizeof(shortcuts));
+ shortcuts_on=shortcuts!=0;
+ int gallery=1;PE_parse_boot_argn("sheng-gallery",&gallery,sizeof(gallery));
+ gallery_on=gallery!=0;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c,store==1)))return error;}
+ shortcuts_on=gallery_on=0;
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent,0)))return error;

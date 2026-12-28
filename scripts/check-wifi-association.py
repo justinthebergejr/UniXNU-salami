@@ -23,7 +23,7 @@ join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'cas
 events = section('// events\n', 'struct channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
 notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
-callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
+callbacks = 'int32_t scanned_dbm(' + section('int32_t scanned_dbm(', '// What the address configuration exchanges')
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq) { nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
@@ -37,6 +37,7 @@ prefix = r'''
 #include <cstdio>
 #include <vector>
 #include "nw_abi.h"
+#include "WifiSignal.h"
 using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
 struct apple80211req { uint32_t req_len; user_addr_t req_data; };
@@ -60,10 +61,19 @@ static void cached_scan_done(void *, void *) {}
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
-static int nw_wifi_bss_count_mock() { return 0; }
-static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
+static unsigned gRescan;
+static void *gRescanCall;
+static void rescan(void *, void *) {}
+static uint32_t gScanFix;
+struct scan_request_head { uint8_t head[128]; };
+static unsigned scan_channels(const scan_request_head &, uint32_t *) { return 0; }
+static bool heard;   // the last scan holds the joined access point, at -70 dBm
+static int nw_wifi_bss_count_mock() { return heard; }
+static int nw_wifi_bss_get_mock(int, nw_bss_info *b) { memset(b, 0, sizeof *b); memcpy(b->bssid, physical.bssid, 6); b->signal_dbm = -70; return 0; }
+static int nw_wifi_scan_mock(const uint8_t *, size_t length, const uint32_t *, unsigned) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
-#define nw_wifi_scan nw_wifi_scan_mock
+#define nw_wifi_scan_channels nw_wifi_scan_mock
+#define nw_wifi_bss_get nw_wifi_bss_get_mock
 static void IOSleep(unsigned ms) {
     sleep_ms += ms;
     if (disconnect_queued && !hold_disconnect) { physical.state = NW_STA_IDLE; disconnect_queued = false; }
@@ -254,13 +264,20 @@ int main() {
     assert(sent[1].code == 9 && sent[1].data.size() == 556);
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4); assert(actual == 21 && valid == 1);
+    // sheng-wifi-join=1: an unmeasured signal (0 dBm) is never reported; the scan's value or the last one stands in.
+    gJoinFix = 1; heard = true; physical.state = NW_STA_UP; physical.signal_dbm = 0; gJoinPending = false;
+    auto rssi = [](const Event &event) { int32_t v; memcpy(&v, event.data.data() + 16 + 4, 4); return v; };
+    sent.clear(); on_connect_done(NW_RES_OK); assert(sent.back().code == 4 && rssi(sent.back()) == -70);
+    physical.signal_dbm = -48; sent.clear(); on_link_update(&physical); assert(sent.size() == 1 && rssi(sent[0]) == -48);
+    sent.clear(); on_link_lost(16); assert(sent[1].code == 4 && rssi(sent[1]) == -48);
+    gJoinFix = 0; sent.clear(); on_link_lost(16); assert(rssi(sent[1]) == 0);   // off: as before
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection and power-off/leave");
 }
 '''
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + power + power_get + scan + auth + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'),
+                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
                 str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
 subprocess.run([str(out / 'test')], check=True)
 (out / 'report.json').write_text(json.dumps({

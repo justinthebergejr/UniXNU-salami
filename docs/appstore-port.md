@@ -58,7 +58,7 @@ So the App Store shim is a new **`store_tool`** (board.toml, e.g. `scripts/build
 
 0. **libCoreFP loads under Darwin** — done (ChatGPT `tools/corefp-darwin`, `JNI_OnLoad` → 0x10006 on salami arm64e).
 1. **Overlay scaffolding** — a `store_tool` + board.toml `store_tool` line + mount patch, gated by `sheng-store`, staging a
-   trivial placeholder launchd daemon that logs and stays up. Prove it runs on a `v-store` boot. (The mechanism is proven by
+   trivial placeholder launchd daemon that logs and stays up. Prove it runs with `sheng-store=1` on the boot line. (The mechanism is proven by
    bluetoothd/wpa_supplicant; this just stands up the salami-side `store_tool` pipeline and repurposes `sheng-store` to gate the
    overlay instead of re-enabling fairplayd.H2.)
 2. **sapd mints anisette** — port the daemon (Bruno's Android-`libCoreFP.so` SAP/ADI, or redfin's macOS-asset OneiOS sapd over
@@ -66,7 +66,7 @@ So the App Store shim is a new **`store_tool`** (board.toml, e.g. `scripts/build
 3. **Mescal/AMSAnisette shim** — a `libmescal.dylib` injected via `DYLD_INSERT_LIBRARIES` into wrapped `accountsd`/`appstored`
    (redfin pattern), proxying Mescal/SAP to sapd. Re-verify selectors + User-Agents + storefront code against iOS 27 (24A446),
    not iPadOS 17 / iOS 16.
-4. **Wire + test** — boot `v-store`, sign in with an authorized account, acquire a free app. Fresh-vnode re-sign downloaded
+4. **Wire + test** — boot with `sheng-store=1`, sign in with an authorized account, acquire a free app. Fresh-vnode re-sign downloaded
    bundles. Record storefront / install / launch as separate checkpoints.
 
 ## Second reference: DenialOfGravity/ios-redfin (Pixel 5, iOS 16.7.16)
@@ -103,6 +103,6 @@ proxy is the better injection half regardless; pick the sapd backend at mileston
 
 - Proprietary blobs (`libCoreFP.so`, Apple Music APK, any pinned Apple binaries) stay out of git, like `tfa98xx.cnt`.
 - Bruno's code is BSD-2-Clause-Patent — reusable with the license header kept.
-- Every piece gated behind the existing `sheng-store` switch (`v-store` boot entry); default iOS unaffected.
+- Every piece gated behind the existing `sheng-store` switch (no menu entry now); default iOS unaffected.
 - The same overlay later lets us drop the looping `BTAudioHALPlugin` (README Known issue #2 / audio loop), so milestone 1 has a
   second payoff.

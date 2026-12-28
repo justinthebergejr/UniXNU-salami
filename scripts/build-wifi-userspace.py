@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -62,6 +63,19 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "Umask": 0o77, "ProcessType": "Interactive",
     "StandardOutPath": "/var/log/unixnu-wifi.log", "StandardErrorPath": "/var/log/unixnu-wifi.log"}
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
+# The one-shot icon store reset (package/IconCacheReset.c) rides on this add-on, whose jobs launchd may run from /usr/libexec.
+# A new ICON_CACHE_GENERATION makes the phone draw all its icons again once.
+ICON_CACHE_GENERATION = os.environ.get("UNIXNU_ICON_CACHE_GENERATION", "1")
+sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+reset = out / "bin/unixnu-icon-cache-reset"
+subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror",
+                "-o", reset, root / "package/IconCacheReset.c"], check=True)
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier", "org.unixnu.icon-cache.reset",
+                "--entitlements", entitlements, reset], check=True)
+subprocess.run(["codesign", "--verify", "--strict", reset], check=True)
+(out / "daemons/org.unixnu.icon-cache.reset.plist").write_bytes(plistlib.dumps({
+    "Label": "org.unixnu.icon-cache.reset", "ProgramArguments": ["/usr/libexec/unixnu-icon-cache-reset", ICON_CACHE_GENERATION],
+    "RunAtLoad": True, "LaunchOnlyOnce": True, "UserName": "root"}))
 files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({"built": True, "target": args.target,
     "cdhash": match[1], "hardware_verified": False, "firmware_prefix": firmware_prefix,

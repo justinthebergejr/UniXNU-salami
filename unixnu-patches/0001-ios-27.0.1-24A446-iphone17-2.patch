@@ -119,7 +119,7 @@ new file mode 100644
 index 0000000..99cedde
 --- /dev/null
 +++ b/profiles/os/ios-27.0.1-24A446/profile.toml
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,172 @@
 +["os"]
 +"name" = "ios-27.0.1-24A446"
 +"arch" = "arm64e"

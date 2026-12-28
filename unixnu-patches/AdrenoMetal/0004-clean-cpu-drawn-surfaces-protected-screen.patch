@@ -1,0 +1,310 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index de1adc9..2e6c99b 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -604,7 +604,7 @@ static void logTexture(const char *kind,MTLTextureDescriptor *d,IOSurfaceRef sur
+         made?"made":"REFUSED",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,bytes,(unsigned long)offset,
+         (unsigned long)row);
+ }
+-// The last refused surface texture: the check that refused it (1 plane, 2 base, 3 plane range, 4 import, 5 texture), the surface's format,
++// The last refused surface texture: the check that refused it (1 plane, 2 base, 3 plane range, 4 import, 5 texture, 6 protected), the surface's format,
+ // planes, requested plane, plane offset, plane row bytes and allocation, and the descriptor's size and pixel format.
+ struct SurfaceRefusal {uint32_t step,format,planes,plane,pixelFormat;uint64_t offset,row,allocation,width,height,surfaceWidth,surfaceHeight,rotation;bool framebufferOnly;};
+ static SurfaceRefusal gSurfaceLastRefusal;
+@@ -618,12 +618,20 @@ static void logTexture(const char *kind,MTLTextureDescriptor *d,IOSurfaceRef sur
+ __attribute__((weak)) volatile uint32_t native_prime_rate;
+ __attribute__((weak)) volatile uint32_t native_prime_functions_resumed;
+ }
++static NSString *lastError();
+ static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {
+  gSurfaceRefusals++;
+  SurfaceRefusal r={step,surface?IOSurfaceGetPixelFormat(surface):0,surface?(uint32_t)IOSurfaceGetPlaneCount(surface):0,(uint32_t)plane,
+                    d?(uint32_t)d.pixelFormat:0,offset,row,surface?IOSurfaceGetAllocSize(surface):0,d?d.width:0,d?d.height:0,
+                    surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,textureRotation(d),textureFlag(d,"framebufferOnly")};
+- std::lock_guard<std::mutex> lock(gProblemLock);gSurfaceLastRefusal=r;
++ {std::lock_guard<std::mutex> lock(gProblemLock);gSurfaceLastRefusal=r;}
++ // The first 40 of a process, then one in 256, also in the unified log: read over USB, where the telemetry needs recovery.
++ const uint64_t n=gSurfaceRefusals.load();
++ if(n<=40 || !(n&255))
++  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal surface refused %llu: step %u OSType %08x plane %u/%u pf %u usage %lx %llux%llu of %llux%llu at %llu row %llu alloc %llu: %{public}s",
++   (unsigned long long)n,r.step,r.format,r.plane,r.planes,r.pixelFormat,d?(unsigned long)d.usage:0ul,(unsigned long long)r.width,
++   (unsigned long long)r.height,(unsigned long long)r.surfaceWidth,(unsigned long long)r.surfaceHeight,(unsigned long long)r.offset,
++   (unsigned long long)r.row,(unsigned long long)r.allocation,step==4 || step==5?(lastError().UTF8String?:"?"):"-");
+ }
+ static void noteFormat(uint32_t format,bool made) {
+  std::lock_guard<std::mutex> lock(gProblemLock);
+@@ -900,7 +908,6 @@ - (void)setResponsibleProcess:(int)pid {(void)pid;}
+ // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
+ // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
+ #define NB_RESOURCE_SPI \
+-- (uint64_t)protectionOptions {return 0;} \
+ - (id<MTLHeap>)heap {return _parentHeap;} \
+ - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+ - (void)waitUntilComplete {waitForResource(self);}
+@@ -925,6 +932,8 @@ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSU
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
+ @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
++@property(nonatomic) uint64_t protection;   // the protection options it was made with (screenProtection)
++@property(atomic) uint64_t cleanedSeed;   // its surface's seed + 1 when its lines were last cleaned (cleanSurfaces), 0: never
+ - (void)countUse;
+ @end
+ // The render server counts the surfaces it textures in use while the textures live (countUse).
+@@ -962,6 +971,7 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+ - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
+ - (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
+ NB_RESOURCE_SPI
++- (uint64_t)protectionOptions {return 0;}
+ @end
+ // Reuse only an import still held by a texture/view or pending command. Weak
+ // values never extend a GPU allocation's lifetime. The strong buffer snapshot
+@@ -1133,6 +1143,31 @@ static bool singleSample() {
+  }();
+  return enabled;
+ }
++// A switch on the boot line (kern.bootargs): name=0 turns it off.
++static bool bootSwitch(const char *name) {
++ char line[1100]={};size_t size=sizeof line-1;
++ if(sysctlbyname("kern.bootargs",line,&size,nullptr,0))return true;
++ const std::string all=std::string(" ")+line+" ",off=std::string(" ")+name+"=0 ";
++ return all.find(off)==std::string::npos;
++}
++// Protected content (copy-protected video). CoreAnimation takes a built-in panel for a protected one without asking, so while such a video
++// is on screen it asks for its own buffers and command buffers with protection options and drops each buffer that does not answer them:
++// the whole screen went black, status bar included. Nothing here keeps pixels protected, so the picture itself is never let in: a texture
++// that reads a protected surface is refused (surfaceProtection), its layer stays empty, and the buffers that answer the options hold the
++// rest of the interface only. The render server alone; every other client is told 0 as before. protected-screen=0 turns it off.
++static bool protectedScreen() {
++ static const bool on=getenv("NATIVE_METAL_PROTECTED_SCREEN")!=nullptr || (nativeIsRenderServer() && bootSwitch("protected-screen"));
++ return on;
++}
++static uint64_t protectionOf(MTLTextureDescriptor *d) {
++ static const SEL ask=sel_registerName("protectionOptions");
++ return [d respondsToSelector:ask]?((uint64_t (*)(id,SEL))objc_msgSend)(d,ask):0;
++}
++static uint64_t screenProtection(MTLTextureDescriptor *d) {return protectedScreen()?protectionOf(d):0;}
++static uint64_t surfaceProtection(IOSurfaceRef surface) {
++ static const auto ask=reinterpret_cast<uint64_t (*)(IOSurfaceRef)>(dlsym(RTLD_DEFAULT,"IOSurfaceGetProtectionOptions"));
++ return ask && surface?ask(surface):0;
++}
+ static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
+  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
+ }
+@@ -1192,10 +1227,11 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  return (MTLPurgeableState)answer;
+ }
+ NB_RESOURCE_SPI
++- (uint64_t)protectionOptions {return _protection;}
+ - (id<MTLTexture>)view:(NmbTexture *)handle {
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+- view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
++ view.protection=_protection;view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}
+  return (id<MTLTexture>)view;
+ }
+@@ -1258,7 +1294,7 @@ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion
+ // iPadOS 27's sys_dcache_flush is a barrier alone (dsb ish; ret): the call did no maintenance, while finding each surface's base address
+ // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
+ // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
+-// unmapped, and write-combined surfaces hold no line at all.
++// unmapped, and write-combined surfaces hold no line at all. What the CPU draws after the map is cleaned below (cleanSurfaces).
+ #if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000
+ static constexpr bool kSurfaceFlush=false;
+ #else
+@@ -1283,6 +1319,45 @@ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
+  }
+  return flushed;
+ }
++// Where sys_dcache_flush does nothing, the CPU's lines are cleaned here before the GPU reads: the runtime maps every import writable, and the
++// kernel leaves such imports alone after it mapped them (NativeAdrenoVm importedUntouched), which holds for what only the GPU draws, not for
++// a surface the CPU keeps drawing into: a frame of software-decoded video or an app's own drawing reached the GPU with lines still in
++// the caches (short dashes over animated cover art, flicker). A surface's seed changes whenever the CPU locked it for writing, so a
++// surface costs nothing while it does not change. By address to the point of coherency, for every CPU. The seed is read before and kept
++// after the cleaning, so a commit on another thread cleans again rather than passing this one. surface-clean=0 turns it off.
++static std::atomic<uint64_t> gCleanCount,gCleanBytes,gCleanUs,gCleanSkips;
++static bool cleansSurfaces() {
++ static const bool on=getenv("NATIVE_METAL_SURFACE_CLEAN")!=nullptr || (!kSurfaceFlush && !gSkipSurfaceFlush && bootSwitch("surface-clean"));
++ return on;
++}
++static void cleanLines(uintptr_t start,size_t length) {
++#if defined(__aarch64__)
++ // 64 bytes: SM8550's line, and none is shorter on an Apple chip. CTR_EL0 traps in user mode here (XNU leaves SCTLR_EL1.UCT off).
++ const uintptr_t line=64,end=start+length;
++ for(uintptr_t at=start&~(line-1);at<end;at+=line)__asm__ volatile("dc civac, %0"::"r"(at):"memory");
++ __asm__ volatile("dsb ish":::"memory");
++#endif
++}
++static uint64_t cleanSurfaces(NSMutableSet *surfaces) {
++ if(!surfaces.count || !cleansSurfaces())return 0;
++ struct Changed {uintptr_t base;size_t bytes;NBTexture *texture;uint64_t seed;};
++ std::vector<Changed> changed;
++ for(NBTexture *texture in surfaces)if(texture.surface) {
++  const uint64_t seed=(uint64_t)IOSurfaceGetSeed(texture.surface)+1;
++  if(texture.cleanedSeed==seed){gCleanSkips++;continue;}
++  void *base=IOSurfaceGetBaseAddress(texture.surface);if(!base)continue;
++  changed.push_back({(uintptr_t)base,IOSurfaceGetAllocSize(texture.surface),texture,seed});
++ }
++ if(changed.empty())return 0;
++ std::sort(changed.begin(),changed.end(),[](const Changed &a,const Changed &b){return std::tie(a.base,a.bytes)<std::tie(b.base,b.bytes);});
++ uint64_t cleaned=0;const uint64_t began=nowUs();
++ for(size_t i=0;i<changed.size();i++) {
++  if(i && changed[i].base==changed[i-1].base && changed[i].bytes==changed[i-1].bytes)continue;
++  cleanLines(changed[i].base,changed[i].bytes);gCleanCount++;cleaned+=changed[i].bytes;
++ }
++ for(const Changed &c:changed)c.texture.cleanedSeed=c.seed;
++ gCleanBytes+=cleaned;gCleanUs+=nowUs()-began;return cleaned;
++}
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
+@@ -1822,6 +1897,7 @@ @interface NBCommandBuffer : NBObject {
+  uint64_t createdUs;
+  uint64_t traceNumber;
+  uint32_t createCpu,createTid,commitCpu,commitTid;
++ uint64_t _protection;   // the options the render server set (protectedScreen)
+  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
+  std::vector<WatchedSource> watched;
+ }
+@@ -2900,9 +2976,12 @@ - (void)watchTexture:(NBTexture *)texture {
+ - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
+ - (BOOL)retainedReferences {return YES;}
+ // Protected content is not supported (the runtime's AppleOnlyCall::SetProtectionOptions takes Metal's default only): any other option fails
+-// the command buffer.
+-- (uint64_t)protectionOptions {return 0;}
+-- (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
++// the command buffer, except the render server's own (protectedScreen), whose commands can read no protected surface.
++- (uint64_t)protectionOptions {return _protection;}
++- (void)setProtectionOptions:(uint64_t)options {
++ if(protectedScreen()){_protection=options;return;}
++ if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];
++}
+ - (void)refuse:(NSString *)what {
+  if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}
+ }
+@@ -3225,7 +3304,7 @@ - (void)submit {
+  }
+  if(!self.encodeFailure) {
+   frontStage(traceNumber,self.commitIndex,4);
+-  const uint64_t flushed=flushSurfaces(_surfaces);
++  const uint64_t flushed=flushSurfaces(_surfaces)+cleanSurfaces(_surfaces);
+   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
+@@ -3943,7 +4022,7 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+- texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
++ texture.protection=screenProtection(d);texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset {return [self textureWithDescriptor:d offset:offset];}
+@@ -4222,6 +4301,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
++ texture.protection=screenProtection(d);
+  return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+@@ -4231,6 +4311,9 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
+  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
+  if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
++ // A protected surface is only ever drawn into, by the render server (its screen); what would read it is refused.
++ const uint64_t guarded=surfaceProtection(surface)|protectionOf(d);
++ if(guarded && protectedScreen() && !(d.usage&MTLTextureUsageRenderTarget)){refuseSurface(6,surface,d,plane,guarded,0);return nil;}
+  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
+  if(planes)gSurfacePlanar++;
+  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+@@ -4245,7 +4328,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
++ texture.protection=screenProtection(d);gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -4876,6 +4959,8 @@ static size_t native_bridge_metal_formats_locked(char *out,size_t size) {
+  row("J completed wait n=%llu total=%llums max=%llums t=%llu",(unsigned long long)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()),(unsigned long long)gWaitTimeouts.load());
+  row("J resource wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
+  row("J resource checks=%llu skipped=%llu",(unsigned long long)gResourceChecks.load(),(unsigned long long)gResourceSkipped.load());
++ row("J surface clean n=%llu bytes=%llu us=%llu same=%llu",(unsigned long long)gCleanCount.load(),(unsigned long long)gCleanBytes.load(),
++  (unsigned long long)gCleanUs.load(),(unsigned long long)gCleanSkips.load());
+  row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+   (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),
+   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
+diff --git a/bridge/surface_clean_host.mm b/bridge/surface_clean_host.mm
+new file mode 100644
+index 0000000..68fc16c
+--- /dev/null
++++ b/bridge/surface_clean_host.mm
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: MIT
++// A surface the CPU changed is cleaned before the next commit that uses it, once however many textures share it, and not again until it
++// changes; and the render server's protected screen: buffers answer the options they were asked for, a texture that would read a protected
++// surface is refused, one that draws into it is made. Host only: the Mac's GPU is coherent, so this checks the bookkeeping, not the pixels.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <IOSurface/IOSurfaceRef.h>
++#import <objc/message.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include "../NativeBridgeMetalFrontend.h"
++#define CHECK(x) do{if(!(x)){std::printf("FAIL %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
++static void row(unsigned long long out[4]) {
++ static char text[16384];native_bridge_metal_telemetry(text,sizeof text);
++ const char *line=strstr(text,"J surface clean ");
++ CHECK(line && sscanf(line,"J surface clean n=%llu bytes=%llu us=%llu same=%llu",out,out+1,out+2,out+3)==4);
++}
++static void protect(id object,uint64_t options) {((void (*)(id,SEL,uint64_t))objc_msgSend)(object,sel_registerName("setProtectionOptions:"),options);}
++static uint64_t protection(id object) {return ((uint64_t (*)(id,SEL))objc_msgSend)(object,sel_registerName("protectionOptions"));}
++int main(int argc,char **argv) {
++ if(argc!=3)return 2;
++ setenv("NATIVE_METAL_SURFACE_CLEAN","1",1);setenv("NATIVE_METAL_PROTECTED_SCREEN","1",1);
++ @autoreleasepool {
++  id<MTLDevice> device=native_bridge_metal_open(argv[1],argv[2],0x6e6d62,nullptr);CHECK(device);
++  constexpr unsigned w=64,h=16;
++  IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@(w),(id)kIOSurfaceHeight:@(h),
++   (id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfaceBytesPerRow:@(w*4),(id)kIOSurfacePixelFormat:@((uint32_t)'BGRA')});CHECK(surface);
++  MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
++  d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead;
++  id<MTLTexture> a=[device newTextureWithDescriptor:d iosurface:surface plane:0],b=[device newTextureWithDescriptor:d iosurface:surface plane:0];CHECK(a && b);
++  id<MTLCommandQueue> queue=[device newCommandQueue];
++  id<MTLBuffer> out=[device newBufferWithLength:2*w*h*4 options:MTLResourceStorageModeShared];
++  auto draw=[&](unsigned char value) {
++   id<MTLCommandBuffer> command=[queue commandBuffer];id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
++   NSUInteger at=0;for(id<MTLTexture> t in @[a,b]) {
++    [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toBuffer:out
++     destinationOffset:at destinationBytesPerRow:w*4 destinationBytesPerImage:w*h*4];at+=w*h*4;
++   }
++   [blit endEncoding];[command commit];[command waitUntilCompleted];CHECK(command.status==MTLCommandBufferStatusCompleted);
++   for(unsigned i=0;i<2*w*h*4;i++)CHECK(((unsigned char *)out.contents)[i]==value);
++  };
++  auto fill=[&](unsigned char value){CHECK(!IOSurfaceLock(surface,0,nullptr));memset(IOSurfaceGetBaseAddress(surface),value,IOSurfaceGetAllocSize(surface));
++   CHECK(!IOSurfaceUnlock(surface,0,nullptr));};
++  unsigned long long r[4],s[4];row(r);
++  fill(0x11);draw(0x11);row(s);CHECK(s[0]==r[0]+1 && s[1]==r[1]+IOSurfaceGetAllocSize(surface));
++  draw(0x11);row(r);CHECK(r[0]==s[0] && r[3]==s[3]+2);
++  fill(0x22);draw(0x22);row(s);CHECK(s[0]==r[0]+1);
++  CHECK(!IOSurfaceLock(surface,kIOSurfaceLockReadOnly,nullptr) && !IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr));
++  draw(0x22);row(r);CHECK(r[0]==s[0]);
++  // The protected screen.
++  MTLTextureDescriptor *p=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
++  p.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;p.storageMode=MTLStorageModePrivate;protect(p,7);CHECK(protection(p)==7);
++  id<MTLTexture> screen=[device newTextureWithDescriptor:p];CHECK(screen && protection(screen)==7 && protection(a)==0);
++  p.storageMode=MTLStorageModeShared;
++  id<MTLTexture> target=[device newTextureWithDescriptor:p iosurface:surface plane:0];CHECK(target && protection(target)==7);
++  p.usage=MTLTextureUsageShaderRead;CHECK(![device newTextureWithDescriptor:p iosurface:surface plane:0]);
++  id<MTLCommandBuffer> command=[queue commandBuffer];protect(command,7);CHECK(protection(command)==7);
++  MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=screen;
++  pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++  [[command renderCommandEncoderWithDescriptor:pass] endEncoding];[command commit];[command waitUntilCompleted];
++  CHECK(command.status==MTLCommandBufferStatusCompleted);
++  CFRelease(surface);
++ }
++ std::puts("PASS: a changed surface is cleaned once per change; protected buffers answer their options and a protected picture is refused");
++}

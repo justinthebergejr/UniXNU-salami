@@ -160,8 +160,20 @@ kernel_args = [
   # on UART14 with BT_EN gpio81, ADSP battery manager over PMIC GLINK, DWC3). sheng-adsp=2 also starts the battery (BatteryProbe).
   # log-audio carries the [adsp] rows; the line has a 1000-byte limit, so log-input/display/gpu are off (add back when needed).
   "sheng-adsp=2", "sheng-wifi=5", "sheng-bluetooth=1", "sheng-usb=1", "sheng-cpufreq=4",
-  "sheng-cpufreq-boost-ms=300", "sheng-cpufreq-frame-ms=0",
   "no-lc=1", "vsync=60", "vsync-fixed=1", "sheng-disable-watchdogd=1", "sheng-lite=1",
+]
+# Audio (UniXNU-fuxi's list for the same VirtualAudio of 24A446; offsets and original bytes checked against the iPhone17,2 file). The
+# speaker routes want Apple's speaker protection, which measures an amplifier this phone does not have, and the last entry makes
+# VirtualAudio's own IsVirtualDevice question answer no (vmm-present stays 1 for AMFI). The kernel applies a fixup only where the
+# original bytes are found. No protection runs, so AudioProbe.cpp keeps playback 12 dB down (sheng-audio-cap).
+text_fixups = [
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  "VirtualAudio,31caac,f80a0994,000080d2",
 ]
 
 [payload.runtime]
@@ -207,10 +219,12 @@ store_target = "arm64e-apple-ios27.0"
 # Instead, a union shadow (scripts/build-btaudio-shadow.py) disables the stock BTAudioHALPlugin: the kernel unions
 # /private/var/ngpu/audio over /System/Library/Audio/Plug-Ins/HAL, so an upper BTAudioHALPlugin.driver/Info.plist with no
 # AudioServerPlugIn factory makes the audio server skip the plug-in. That stops audiomxd's endless "listener failed to activate"
-# loop (36% of all system log traffic, 2026-12-15 capture). No VirtualAudio, no executable, no carried system plug-in. The audio
-# mount is unconditional, so this is build-time (flip audio_tool off to revert); it cannot break boot (worst case the loop persists).
+# loop (36% of all system log traffic, 2026-12-15 capture). No carried system plug-in. The audio mount is unconditional, so the shadow
+# is build-time (flip audio_tool off to revert). Without the stock plug-in, Bluetooth audio probably has no output device.
+# The same script also stages the real ShengAudio plug-in, which withdraws unless sheng-audio-hal is set (0, the default; 2 offers the
+# device names the iPhone's routing layer looks for; boot menu "iPhone audio test").
 audio_tool = "scripts/build-btaudio-shadow.py"
-audio_target = "ios27"
+audio_target = "arm64e-apple-ios27.0"
 # launchd loads spaceattributiond (Settings > iPhone Storage sizes) only where the device tree has /filesystems e-apfs. That property
 # also turns on Enhanced APFS in the APFS kext (new volume format, volume fixups at mount, metadata crypto), so the board does not
 # set it; the merged cache drops the requirement for this job instead (unixnu-patches/0004). Boot 9: "Service cannot be loaded on
@@ -221,6 +235,7 @@ launchd_job_device_tree = ["com.apple.spaceattributiond"]
 # moved). It also lets user apps install. Turned on by appsync=1 (package/BootWatchdogPolicy.c); appsync=0 in the menu turns it off.
 appsync = true
 
+# The kernel changes these two for the agent as sheng-icons says (salami-icon-environment.patch); by default it takes CI_ENABLE_METAL_GPU away.
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
 FORCE_SOFTWARE_RENDERER = "0"
 CI_ENABLE_METAL_GPU = "0"
@@ -270,6 +285,16 @@ thin-bezel = 1
 # 89 scanout pixels after the 1320 -> 1080 scaling); adjust until the zoom's corners meet the glass.
 display-corner-radius = "2400000001000000"
 
+# The tuning set VirtualAudio loads: /Library/Audio/Tunings/AID8017 is the iPhone17,2's, as in Apple's own tree. Without the ID it
+# looked for set 0, its start-up ended in "Need valid DSPConfig for webcam recording" and iOS had no audio device (2026-12-28).
+[adt.product.audio.u32]
+acoustic-id = 8017
+
+# MobileGestalt camera-flash, which the flashlight button needs. The button's work is done by AppSync's Flashlight.m and
+# package/FuxiFlashProbe.cpp; with sheng-flash=0 iOS is told that there is no flashlight.
+[adt.product.camera.u32]
+flash = 1
+
 [adt.defaults.u32]
 sleep-disabled = 1
 # No Apple PMGR or SEP: report a virtual platform, so AMFI does not wait for an ApplePMGRNub (as the reference board).
@@ -287,6 +312,11 @@ device_type = "buttons"
 
 [adt.buttons.strings]
 button-names = ["hold", "voldown", "volup"]
+
+# MobileGestalt ringer-switch is true where this property exists (libMobileGestalt of 24A446; the value is not read). With it iOS treats
+# the alert slider as the ring/silent switch. function-button_ringeren would mean the Action button instead, so it stays out.
+[adt.buttons.bytes]
+function-button_ringerab = "00000000"
 
 [adt.buttons.u32]
 home-button-type = 2

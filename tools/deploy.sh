@@ -5,15 +5,21 @@
 #   tools/deploy.sh            full cycle (the phone must be in recovery with ADB on before the write step; the script waits)
 #   tools/deploy.sh --no-build pack and write the current payload again
 #   tools/deploy.sh --full     also write the OS and SystemOS windows (first install, or after the IPSW or the windows change)
-# Options combine. Normally only the manifest and everything from the first data object on are written; that offset comes from the
-# root image's layout (userdata-root.json), and the windows must match the last full write.
+#   tools/deploy.sh --mem 8    give iOS 8 GiB instead of 12 (6 to 12; for this payload, no rebuild). More than 8 needs SALAMI_BOOT_IMG with the
+#                              tools/loader changes (default ../ios-12g.img), which take less when there is no such block
+# Options combine. Normally only the manifest and everything from the first data object on are written (tools/root-tail.py makes just
+# those, without the OS images); the windows are the ones of the last full write. --full builds and writes the whole root image.
 set -euo pipefail
-BUILD=1 FULL=0
-for a in "$@"; do
-  case $a in --no-build) BUILD=0 ;; --full) FULL=1 ;; *) echo "unknown option $a"; exit 1 ;; esac
+BUILD=1 FULL=0 MEM=12
+while [ $# -gt 0 ]; do
+  case $1 in --no-build) BUILD=0 ;; --full) FULL=1 ;; --mem) MEM=${2:-}; shift ;; *) echo "unknown option $1"; exit 1 ;; esac
+  shift
 done
+case $MEM in 6|7|8|9|10|11|12) ;; *) echo "--mem takes 6 to 12"; exit 1 ;; esac
 DEV=$(cd "$(dirname "$0")/.." && pwd)
 TOP=$(dirname "$DEV")
+BOOT=${SALAMI_BOOT_IMG:-$TOP/ios-12g.img}
+[ -f "$BOOT" ] || { echo "no boot image $BOOT (tools/loader/README.md)"; exit 1; }
 UX=$TOP/UniXNU
 WORK=${SALAMI_OUT:-$HOME/salami-build/out}/salami/ios-27.0.1-24A446/salami_ios27
 IMG=$UX/out/salami/ios-27.0.1-24A446/salami_ios27/userdata/userdata-root.img
@@ -37,16 +43,29 @@ fi
 say "boot menu switches"
 # Each entry boots the same image with one more feature switched off (a KEY=0 on the command line beats the built-in argument), so a
 # stacked build that misbehaves is narrowed down on the phone, without a rebuild.
-# SALAMI_DEFAULT=<id> boots that entry unless another is picked (SALAMI_DEFAULT=v-store: the App Store test).
+# SALAMI_DEFAULT=<id> boots that entry unless another is picked (SALAMI_DEFAULT=v-audio: the audio test).
 # The phone's screen shows about five entries after iOS: keep the list that short (switches without an entry still work on the line).
 python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 --default "${SALAMI_DEFAULT:-xnu}" \
-  --variant 'v-genitouch|iOS - GENI touch test|sheng-touch-geni=1 log-input=1 !log-audio !log-wifi' \
-  --variant 'v-store|iOS - App Store service test|sheng-store=1 !log-audio' \
-  --variant 'v-notfa|iOS - no speaker amps|sheng-audio-tfa=0 !log-wifi' \
-  --variant 'v-nofreeze|iOS - wallpaper freeze off|sheng-no-freeze-wallpaper=1 !log-wifi' \
-  --variant 'v-battdbg|iOS - battery+power debug log|log-power=1 !log-wifi' \
+  --variant 'v-8g|iOS (8GB)|darwinboot-mem=8' \
+  --variant 'v-bt|iOS + Bluetooth audio (test)|sheng-bt-audio=1' \
+  --variant 'v-redraw|iOS - redraw all icons|sheng-icon-reset=1 !log-wifi' \
+  --variant 'v-oldvideo|iOS - old video and sound path|surface-clean=0 protected-screen=0 sheng-audio-lag=1440 !log-wifi' \
+  --variant 'v-softicons|iOS - icons drawn in software|sheng-icons=2 !log-wifi' \
+  --variant 'v-nosound|iOS - no iPhone sound|sheng-audio-hal=0 !log-wifi' \
+  --variant 'v-nonew|iOS - without the new features|darwinboot-mem=8 salami-safe=1 wallpaper-freeze=1 surface-clean=0 protected-screen=0 !log-wifi !log-audio' \
   | tail -1
 
+say "memory"
+python3 "$DEV/tools/salami-mem.py" "$WORK/payload/payload.img" "$MEM"
+
+if [ "$FULL" = 0 ]; then
+  say "manifest and data objects"
+  [ -f "$WRITTEN" ] || { echo "no record of the windows on the phone ($WRITTEN); run tools/deploy.sh --no-build --full"; exit 1; }
+  PART=$WORK/root-tail
+  read -r TAIL S <<<"$(python3 "$DEV/tools/root-tail.py" "$WRITTEN" "$PART" OS.vroot="$DEV/out/salami/vroot/OS.vroot" \
+    SystemOS.vroot="$DEV/out/salami/vroot/SystemOS.vroot" Payload="$WORK/payload/payload.img")"
+  [ -n "$S" ] || { echo "root-tail.py failed"; exit 1; }
+else
 say "root image with the payload"
 cd "$UX"
 ./unixnu build userdata --object OS.vroot="$DEV/out/salami/vroot/OS.vroot" --object SystemOS.vroot="$DEV/out/salami/vroot/SystemOS.vroot" \
@@ -68,14 +87,8 @@ PY
 )
 read -r TAIL S IMGSHA <<<"$(sed -n 1p <<<"$layout")"
 WIN=$(sed -n 2p <<<"$layout")
-echo "objects from MiB $TAIL, image $S MiB"
-if [ "$FULL" = 0 ]; then
-  if [ ! -f "$WRITTEN" ]; then
-    echo "no record of the last full write; assuming the phone holds these windows (run --full if unsure)"
-    mkdir -p "$SEED" && printf '%s\n' "$WIN" > "$WRITTEN"
-  fi
-  [ "$(cat "$WRITTEN")" = "$WIN" ] || { echo "the OS/SystemOS windows changed since the last full write; run tools/deploy.sh --no-build --full"; exit 1; }
 fi
+echo "objects from MiB $TAIL, image $S MiB"
 
 say "phone: recovery with ADB on (Erweitert > ADB aktivieren)"
 until "$DEV/tools/rec.sh" >/dev/null 2>&1; do printf '.'; sleep 3; done
@@ -91,11 +104,11 @@ if [ "$FULL" = 1 ]; then
   echo "image verified ${IMGSHA:0:12}"
 else
   say "write the manifest and the tail from MiB $TAIL"
-  dd if="$IMG" bs=1048576 count=1 2>/dev/null | adb exec-in "$G && dd of=/dev/block/sda15 bs=1048576 conv=notrunc && sync"
-  dd if="$IMG" bs=1048576 skip="$TAIL" 2>/dev/null | adb exec-in "$G && dd of=/dev/block/sda15 bs=1048576 seek=$TAIL conv=notrunc && sync"
+  dd if="$PART/manifest.bin" bs=1048576 2>/dev/null | adb exec-in "$G && dd of=/dev/block/sda15 bs=1048576 conv=notrunc && sync"
+  dd if="$PART/tail.bin" bs=1048576 2>/dev/null | adb exec-in "$G && dd of=/dev/block/sda15 bs=1048576 seek=$TAIL conv=notrunc && sync"
   for part in "0 1 manifest" "$TAIL $((S - TAIL)) tail"; do
     read -r off cnt what <<<"$part"
-    want=$(dd if="$IMG" bs=1048576 skip="$off" count="$cnt" 2>/dev/null | shasum -a 256 | cut -c1-64)
+    want=$(shasum -a 256 "$PART/$what.bin" | cut -c1-64)
     got=$(adb shell "dd if=/dev/block/sda15 bs=1048576 skip=$off count=$cnt 2>/dev/null | sha256sum" | cut -c1-64)
     [ "$want" = "$got" ] || { echo "written $what does not match ($got vs $want); not booting"; exit 1; }
     echo "$what verified ${want:0:12}"
@@ -104,4 +117,6 @@ fi
 
 say "boot"
 adb reboot bootloader
-fastboot boot "$TOP/ios.img"
+# SALAMI_SLOT=b: the ADB recovery is on slot A, SteamOS on slot B; make B the normal power-on slot again. iOS boots from either.
+[ -z "${SALAMI_SLOT:-}" ] || fastboot set_active "$SALAMI_SLOT"
+fastboot boot "$BOOT"
