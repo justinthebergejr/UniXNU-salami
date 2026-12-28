@@ -3,7 +3,7 @@
 // salami-keyboard-fix: a launchd job that runs once per boot as mobile and sets an empty "Offline Dictation Status" in
 // com.apple.assistant.support when there is none. assistantd writes that preference once its speech assets resolve, which they do not
 // here; without it every dictation availability query announces a change, and the keyboard queries again and rebuilds itself, in a loop
-// (README Known issues #3; cause found by the Nothing Phone 3a port, rootstockos/UniXNU 1f3f2a8, which puts it in the Data seed). Set
+// (docs/known-issues.md #3; cause found by the Nothing Phone 3a port, rootstockos/UniXNU 1f3f2a8, which puts it in the Data seed). Set
 // here, it also reaches a Data volume that is already in use. sheng-keyboard-fix=0 on the boot line skips it.
 
 #include <CoreFoundation/CoreFoundation.h>

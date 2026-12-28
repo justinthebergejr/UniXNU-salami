@@ -1,7 +1,7 @@
 # AGENTS.md (salami)
 
-This is the OnePlus 11 (salami) port, derived from UniXNU-aston. Read README.md first. Board facts that differ from aston are listed
-in board.toml's header and README "What carries over". Never reuse aston's partition numbers, serial or panel/touch/gauge constants
+This is the OnePlus 11 (salami) port, derived from UniXNU-aston. Read docs/development.md and docs/known-issues.md first. Board facts that differ from aston are listed
+in board.toml's header and docs/development.md. Never reuse aston's partition numbers, serial or panel/touch/gauge constants
 for salami; scripts that hardcode them stop at their first line (scripts/ASTON-ONLY.md). The text below is aston's, kept for its
 build and source conventions.
 
@@ -43,7 +43,7 @@ Run from the UniXNU checkout:
 ./unixnu build kernel --device ../UniXNU-sheng
 ```
 
-Use the README for firmware and payload inputs. Run existing checks
+Use docs/install.md for firmware and payload inputs. Run existing checks
 relevant to the change. Report commands, outputs, missing inputs, and
 hardware observations separately. Record device boot, storage, display,
 input, and GPU checkpoints.

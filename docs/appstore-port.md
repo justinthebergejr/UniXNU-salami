@@ -104,5 +104,5 @@ proxy is the better injection half regardless; pick the sapd backend at mileston
 - Proprietary blobs (`libCoreFP.so`, Apple Music APK, any pinned Apple binaries) stay out of git, like `tfa98xx.cnt`.
 - Bruno's code is BSD-2-Clause-Patent — reusable with the license header kept.
 - Every piece gated behind the existing `sheng-store` switch (no menu entry now); default iOS unaffected.
-- The same overlay later lets us drop the looping `BTAudioHALPlugin` (README Known issue #2 / audio loop), so milestone 1 has a
+- The same overlay later lets us drop the looping `BTAudioHALPlugin` (docs/known-issues.md #2 / audio loop), so milestone 1 has a
   second payoff.

@@ -30,7 +30,7 @@ def find_container():
 def main():
     cnt = find_container()
     if not cnt:
-        print('prepare-salami-tfa: no tfa98xx.cnt (README "Speakers"); the amplifiers will only be identified')
+        print('prepare-salami-tfa: no tfa98xx.cnt (docs/install.md step 3); the amplifiers will only be identified')
         OUT.unlink(missing_ok=True)
         return
     data = cnt.read_bytes()
