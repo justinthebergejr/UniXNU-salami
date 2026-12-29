@@ -78,6 +78,14 @@ static int mock_sink_set_stream(void *ctx, uint32_t amp, uint32_t duration_ms) {
     return 0;
 }
 
+static uint32_t g_taps, g_strength;
+static int mock_sink_play_tap(void *ctx, uint32_t strength_milli) {
+    (void)ctx;
+    g_taps++;
+    g_strength = strength_milli;
+    return 0;
+}
+
 static void init_mock(MockPm8550b *m, fuxi_hap_dev_t *d) {
     memset(m, 0, sizeof *m);
     memset(d, 0, sizeof *d);
@@ -275,6 +283,37 @@ int main(void) {
     CHECK(sink.calls == 4u && sink.last_amp == 0x30u && sink.last_dur_ms == QCOM_HAP_ACTUATOR_DEFAULT_HOLD_MS,
           "sink actuator resumes cleanly after reset_cancel");
     CHECK(sink_ops.start(sink_ops.ctx) == 0, "sink actuator start is safely idempotent when ready");
+
+    /* 10. salami: iOS's short pulses are the motor's own taps, longer ones are streamed. */
+    memset(&sink, 0, sizeof sink);
+    sink.ready = 1;
+    qcom_pmic_haptics_actuator_init_sink(&sink_act, mock_sink_is_ready, mock_sink_set_stream, &sink, 0u);
+    sink_act.play_tap = mock_sink_play_tap;
+    sink_ops = qcom_pmic_haptics_actuator_make_ops(&sink_act);
+    (void)sink_ops.start(sink_ops.ctx);
+#define FEED(...) do { const uint8_t v[] = {__VA_ARGS__}; for (unsigned i = 0; i < sizeof v; ++i) sink_ops.enqueue_sample(sink_ops.ctx, v[i]); } while (0)
+    FEED(0x7F, 0x40, 0);
+    CHECK(g_taps == 1u && g_strength == 1000u && sink.calls == 0u, "a short full pulse is one full tap, nothing streamed");
+    FEED(20, 0);
+    CHECK(g_taps == 2u && g_strength > 300u && g_strength < 500u, "a light one is a lighter tap");
+    FEED(0x60, 0x50, 10, 6, 4, 3, 2, 1, 1, 1, 0);
+    CHECK(g_taps == 3u && sink.calls == 0u, "its decay is dropped");
+    FEED(0x60, 5, 0x60, 5, 0x60, 5, 0);
+    CHECK(g_taps == 6u && sink.calls == 0u, "three pulses are three taps");
+    FEED(0x50, 0x50, 0x50, 0x50, 0x50, 0x50);
+    CHECK(g_taps == 6u && sink.calls == 0u, "still open whether it is a tap");
+    FEED(0x50, 0x48);
+    CHECK(g_taps == 6u && sink.calls == 2u && sink.last_amp == 0x48u, "a longer one is streamed");
+    FEED(0);
+    CHECK(g_taps == 6u && sink.calls == 3u && sink.last_amp == 0u, "and stops at its end, without a tap");
+    FEED(0x7F, 12);
+    for (unsigned i = 0; i < 20u; ++i) FEED(12);
+    CHECK(g_taps == 7u && sink.calls > 3u && sink.last_amp == 12u, "a soft vibration right behind a tap is still played");
+    FEED(0, 0x40);
+    sink_ops.cancel(sink_ops.ctx);
+    CHECK(g_taps == 8u, "a tap is played even when iOS closes the device right behind it");
+    sink_ops.cancel(sink_ops.ctx);
+    CHECK(g_taps == 8u && sink.last_amp == 0u, "a second close only stops the motor");
 
     if (g_fails) {
         fprintf(stderr, "fuxi_haptics_host: %u/%u FAILED\n", g_fails, g_checks);

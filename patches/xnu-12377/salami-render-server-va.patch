@@ -1,0 +1,22 @@
+salami: backboardd gets the extended (64 GiB) address space. Phone log 2026-12-28 23:41: during a 720p video every new Vulkan block failed with
+VK_ERROR_MEMORY_MAP_FAILED, first now and then, then on each frame, and the picture flickered to black. That the address space ran out is
+the likely reason, not proven; the plug-in's refusal lines now say how much was in use. sheng-render-va=0 keeps the plain map.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4179,6 +4179,16 @@
+ #else
+ #pragma unused(p)
+ #endif /* CONFIG_MACF */
++	/*
++	 * The render server maps every block of GPU memory that it makes, and every surface that it draws. The plain map of a device
++	 * leaves it a few GiB for all of it; give it the map that an app with the extended addressing entitlement gets.
++	 */
++	int render_va = 1;
++	if (!needs_jumbo_va && strcmp(p->p_comm, "backboardd") == 0) {
++		PE_parse_boot_argn("sheng-render-va", &render_va, sizeof(render_va));
++		needs_jumbo_va = render_va != 0;
++		printf("salami render server: %s address space\n", needs_jumbo_va ? "extended" : "plain");
++	}
+ 
+ #if HAS_MTE
+ 	/*

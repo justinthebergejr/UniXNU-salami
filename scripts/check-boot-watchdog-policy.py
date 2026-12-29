@@ -33,8 +33,8 @@ struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char input_jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
 static unsigned char written_data[3072];static size_t written_size;
-static int gallery_off,shortcuts_off;static int setup_arg,reset_arg,lite_arg,store_arg,unlink_error,unlinks;static char unlinked[2][128];
-static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"data-reset"))return 0;if(!strcmp(key,"sheng-shortcuts")){assert(n==4);if(!shortcuts_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-gallery")){assert(n==4);if(!gallery_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-store")){assert(n==4);memcpy(out,&store_arg,4);return store_arg!=0;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,input_jobs,200);return input_jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
+static int gallery_off,shortcuts_off,lskdd_arg;static int setup_arg,reset_arg,lite_arg,store_arg,unlink_error,unlinks;static char unlinked[2][128];
+static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"data-reset"))return 0;if(!strcmp(key,"sheng-shortcuts")){assert(n==4);if(!shortcuts_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-gallery")){assert(n==4);if(!gallery_off)return 0;memset(out,0,4);return 1;}if(!strcmp(key,"sheng-lskdd")){assert(n==4);memcpy(out,&lskdd_arg,4);return lskdd_arg!=0;}if(!strcmp(key,"sheng-store")){assert(n==4);memcpy(out,&store_arg,4);return store_arg!=0;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,input_jobs,200);return input_jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
 static int copyin(uintptr_t s,void *d,size_t n){++calls;memcpy(d,(void *)s,n);return 0;}
 static int k_unlink(proc_t p,struct unlink_args *a,int32_t *r){(void)p;(void)r;++calls;assert(unlinks<2);strcpy(unlinked[unlinks++],(char*)a->path);return unlink_error;}
@@ -91,6 +91,11 @@ int main(void){
  reset();lite_arg=1;store_arg=1;assert(!run());
  assert(!strstr((char*)written_data,h2)&&!strstr((char*)written_data,adid));
  assert(strstr((char*)written_data,"com.apple.fairplayd.A2")&&strstr((char*)written_data,"com.apple.photoanalysisd"));
+ // Videos: lskdd is off with the lite list, with the store switch too, and sheng-lskdd=1 leaves it on.
+ {const char *lskdd="<key>com.apple.lskdd</key><true/>";
+ reset();lite_arg=1;assert(!run()&&strstr((char*)written_data,lskdd));
+ reset();lite_arg=1;store_arg=1;assert(!run()&&strstr((char*)written_data,lskdd));
+ reset();lite_arg=1;lskdd_arg=1;assert(!run()&&!strstr((char*)written_data,lskdd));lskdd_arg=0;}
  reset();lite_arg=1;store_arg=1;strcpy(input_jobs,"com.apple.fairplayd.H2");assert(!run());
  assert(strstr((char*)written_data,h2)&&!strstr((char*)written_data,adid));
  reset();lite_arg=1;store_arg=2;assert(!run()&&strstr((char*)written_data,h2)&&strstr((char*)written_data,adid));

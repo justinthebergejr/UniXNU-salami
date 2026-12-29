@@ -1,35 +1,32 @@
 # Known issues
 
-The state on 28 December 2026. "Confirmed" means seen working on the phone, not only in a test on the Mac. The numbers are fixed, because source files
+The state on 29 December 2026. "Confirmed" means seen working on the phone, not only in a test on the Mac. The numbers are fixed, because source files
 and notes refer to them.
 
-**Open:** [23](#23-music-videos-turn-the-screen-black) · [25](#25-the-power-button-leaves-the-screen-black) · [9](#9-crash-at-the-end-of-shutdown) ·
-[17](#17-slowdowns) · [6](#6-smoothness) · [18](#18-bluetooth-audio) · [26](#26-no-airpods-pairing-card) · [8](#8-vibration) · [11](#11-files-app) · [13](#13-work-and-school-wi-fi) ·
-[4](#4-corner-radius) · [10](#10-appsync-pins) · [12](#12-starting-without-a-computer) · [19](#19-airdrop)
+**Open:** [18](#18-bluetooth-audio) · [8](#8-vibration-in-apps) · [9](#9-crash-at-the-end-of-shutdown) ·
+[27](#27-microphone) · [28](#28-motion-and-light-sensors) · [17](#17-slowdowns) · [6](#6-smoothness) · [26](#26-no-airpods-pairing-card) · [13](#13-work-and-school-wi-fi) ·
+[32](#32-emoji-key-off-screen) · [4](#4-corner-radius) · [10](#10-appsync-pins) · [12](#12-starting-without-a-computer) · [19](#19-airdrop)
 
 ## Open
 
-### 23. Music videos turn the screen black
+### 27. Microphone
 
-For copy-protected video, CoreAnimation asks for protected screen buffers. The driver answered 0, so CoreAnimation dropped them and the whole screen went black.
+iOS listed a microphone that only gave silence, for three reasons: the setup used the reference board's input (AMIC3), it ran only with bit 4 of
+`sheng-audio`, and its samples went to a buffer that the iPhone sound path doesn't read.
 
-- **Tried:** the render server now answers the protection options, and textures that read a protected surface are refused, so that only the video's own
-  picture stays blank (`AdrenoMetal/0004`, `protected-screen=0` turns it off). The host test passes. On the phone the screen still goes black.
-- **What the log shows:** 1643 refused 1320x2946 `&BGA` render targets, "NativeAdrenoMetal surface refused: step 2", which is the base address or size
-  check. Most likely `IOSurfaceGetBaseAddress` is 0 for a protected surface (its row size reads 0 too), and the frontend imports by CPU address.
-- **Next:** import such a surface without a CPU mapping, or have CoreAnimation not ask for protected buffers.
+- **Fix:** the main microphone at the bottom, AMIC1 with bias supply 1 at 1.8 V, as OnePlus's device tree (project 22861) and this phone's SteamOS
+  have it. It powers up at the first recording and is muted between recordings (`startMic` in `AudioProbe.cpp`; `sheng-audio-mic=0` leaves it silent).
+  The capture code and its host test come from UniXNU-fuxi, which has the same codec. That test also found a parser mistake: the DSP's timestamp
+  was read as an offset into the buffer.
+- **Confirmed by ear** (2026-12-29): a 5 s recording in the test app plays back clearly. The first recording takes about half a second to start.
+- **Not done:** the second microphone (AMIC4), noise reduction, calls.
 
-The video's own picture will stay blank either way: nothing here protects its pixels.
+### 28. Motion and light sensors
 
-### 25. The power button leaves the screen black
-
-iOS keeps running and sees every press. CoreBrightness's timed fades never advance on this phone, so the 0 to 1 fade on wake never reaches the
-backlight. Older builds have the same stuck fade at startup.
-
-- **Fix:** `BacklightMode.m` asks for the brightness without a fade (`unixnu-patches/0011`; `backlight-fade=1` brings the fade back). It passes its
-  host test, and CoreBrightness's code applies a change without a fade at once. **It has not been in an image or on the phone yet.**
-- **Until then:** the power button, and possibly auto-lock, can leave the screen black. Restart to recover.
-- **Unknown:** why the fades stall.
+No rotation, auto-brightness, proximity or compass. The sensors sit behind the audio DSP (ADSP). UniXNU's QcomQshSensors drives them on the Xiaomi 13 and can serve
+as the base, but the DSP asks for the phone's own settings and calibration files. `tools/pull-sensor-files.sh` copies them from recovery to
+`~/salami-backup/sensors`; they stay out of the repository. OnePlus's part is in `/odm/etc/sensor` (no "s"), which the pack script has to include.
+The parts for project 22861: accelerometer and gyroscope icm4x6xx or bmi26x, compass ak0991x or mmc56x3x, light and proximity tcs3701. The driver isn't ported yet.
 
 ### 9. Crash at the end of shutdown
 
@@ -46,37 +43,62 @@ the CPU, 80 to 112 ms a frame. SpringBoard also retries the missing CommCenter o
 
 ### 6. Smoothness
 
-About 17 frames a second under a finger in the diagnostic capture, which included the keyboard loop of #3. Next: compare GENI and GPIO touch with the same
+Scrolling the test app's grid of shadowed, animated tiles looks laggy (2026-12-29), although the app itself gets 60 updates a second. About 17 frames a second under
+a finger in the diagnostic capture, which included the keyboard loop of #3. Next: compare GENI and GPIO touch with the same
 scroll (touch-thread CPU time, failures, frame timing). The GENI test needs I²C firmware and FIFO support on SE4.
 
 ### 18. Bluetooth audio
 
-AirPods pair, but play no sound (confirmed 2026-12-28).
+AirPods play and switch between transparency, adaptive and noise cancellation (confirmed 2026-12-29). Three `text_fixups` in board.toml made that work: two stop the
+plug-in from restarting a failed listener without end, one stops it from announcing "hearing settings changed" after every route change, which had
+iOS rebuild the route twice a second until its watchdog killed the audio server. Changes to the AirPods' hearing settings may only apply at the next connection.
 
-The stock BTAudioHALPlugin loops on `com.apple.BTAudioHALPluginAccessories` ("Operation already in progress", about 500 times a second), so the port's plug-in
-directory disables it. `sheng-bt-audio=1` (boot menu: *iOS + Bluetooth audio*) leaves it on. Not tried, and it may loop again.
+The volume works too (confirmed 2026-12-29). It was stuck at 100%: iOS sent the volume to the AirPods, and also told them that it would lower the sound itself, which it can't here ("software volume command
+  expired"). A fourth fixup makes the plug-in answer that it has no software volume.
+Still open: the pairing card ([#26](#26-no-airpods-pairing-card)).
 
 ### 26. No AirPods pairing card
 
-Opening an AirPods case near the phone does nothing (2026-12-28). Pairing from Settings works. The cause is unknown and no log has been taken yet. First
-checks: whether bluetoothd receives the case's Bluetooth LE advertisements, and whether the services that `sheng-lite` turns off, such as
-identityservicesd, are needed for the card.
+Opening an AirPods case near the phone shows no card. Pairing from Settings works. The phone's log of 2026-12-28 shows that the radio part works: sharingd
+receives the case's broadcasts and hands each to its distance estimator, which never reports "close". Two things may hold it back, and neither is proven:
 
-### 8. Vibration
+- Signal. iOS's general limit for "close" is -45 dBm, averaged over 16 broadcasts. The strongest of 160 readings here was -44, and most were -46 to -58.
+- Count. Only 5 broadcasts reached sharingd between opening the case and the AirPods connecting by themselves. A connected pair shows no card.
 
-The driver works, and the alert slider's tap is confirmed. SpringBoard's own taps (long press, sliders, passcode) go through `kern.salami_haptic` and
-AppSync's `Haptics.m` (`sheng-ui-haptics`). The sandbox refused those writes; `salami-user-apps.patch` allows them, and that hasn't been checked. Taps
-inside other apps and ringtone vibration need `/product/haptics` in the device tree, which also makes backboardd wait for the haptic controller without
-a limit.
+Next: read the limit sharingd sets for AirPods (its binary is on the OS volume), and try with the AirPods forgotten in Settings. An app can't see these
+broadcasts, because iOS keeps Apple's own to itself.
 
-### 11. Files app
+### 8. Vibration in apps
 
-Crashes with SIGSEGV when opened.
+The driver works: the alert slider and SpringBoard's own taps (volume buttons, long press) are confirmed on the phone (2026-12-29). They go through
+`kern.salami_haptic` and AppSync's `Haptics.m` (`sheng-ui-haptics`).
+
+Apps now see the motor (confirmed 2026-12-29), but couldn't move it, and tapping the test button repeatedly froze the app: `com.apple.audio.hapticd` stopped at
+once ("Could not find haptics VAD"), so each request waited about six seconds. VirtualAudio didn't know which iPhone this is, because `/product` had no `product-id`.
+
+`board.toml` now sets the iPhone17,2's own `product-id`, and iOS makes the haptics device and starts its engine. The first image with it crashed: with the model known, iOS
+also takes the phone for one whose microphone and camera dot is drawn by secure hardware. QuartzCore refuses that layer (`CASecureIndicatorLayer`), SpringBoard
+crashed until iOS ran `devicerecoverytool`, and the phone restarted (crash report 2026-12-29 00:50).
+
+Two more `text_fixups` answer "no secure indicator" in SpringBoard and QuartzCore, so the ordinary dot is drawn; `scripts/check-text-fixups.py` checks all fixups
+against the iOS files. Confirmed: no more crash, the dot shows while recording, tapping quickly doesn't freeze the app, and **the ringtone and long vibrations work.**
+
+Light, strong and error taps did nothing. The iOS log shows that they are sent; they are over before the motor, driven as a stream at 1.7 V, has moved.
+
+**Fix to try:** a pulse shorter than 46 ms becomes one of the motor's own taps (`QcomPmicHapticsActuator.h`, `sheng-ios-taps=0`: as before), and AppSync's stand-in for SpringBoard's
+taps is then off. `scripts/check-haptics-host.py` passes. **Not tried on the phone.** The kernel log prints "iOS tap" with the strength.
 
 ### 13. Work and school Wi-Fi
 
 eduroam and other 802.1X (username and password) networks are listed but can't be joined: the driver takes open and WPA2-Personal networks only, and
 iOS gives up before asking it.
+
+### 32. Emoji key off screen
+
+The keyboard's emoji key is always half off the left edge, its center at the edge itself. The black bars in Discord were a separate problem, solved by giving iOS the
+16 Pro Max's own screen size (440x956 points instead of 440x982; boot menu: *old screen size*), confirmed 2026-12-29. The key didn't move with it, so the size isn't its cause.
+
+**Next:** see how iOS places that key. Its inset comes out as 0; the corner radius that board.toml sets ([#4](#4-corner-radius)) is one thing to check, not proven.
 
 ### 4. Corner radius
 
@@ -104,15 +126,20 @@ Needs Apple's peer-to-peer Wi-Fi (AWDL) or Wi-Fi Aware. Ath12kWifi has neither, 
 | 1 | Wi-Fi didn't rejoin by itself | iOS takes a network's age from `TIMESTAMP`, 8 bytes at 0x8d0 of the 2280-byte scan record. The driver filled 1164 bytes, so every network looked too old. Confirmed: it joins about 16 s into the first scan. `sheng-wifi-join=0` brings the old record back. Long sessions, and reconnecting after the access point goes away, aren't tested |
 | 2 | No iOS sound | The device tree lacked `/product/audio` `acoustic-id`, which names the tuning set (`/Library/Audio/Tunings/AID8017`), so VirtualAudio stayed in `AllowOnlyNull`. board.toml sets it, with fuxi's seven VirtualAudio `text_fixups`. The kernel drives the two TFA9873 amps (`SalamiTfa9873.c`); `sheng-audio=19` plays a 2.5 s tone at boot. No speaker protection runs, so playback is kept 12 dB down (`sheng-audio-cap`). Confirmed. Calls and recording aren't tested |
 | 3 | Keyboard laid itself out every 6 ms without Wi-Fi | A missing `Offline Dictation Status` preference (found by rootstockos/UniXNU). `package/SalamiKeyboardFix.c` sets it once at boot (`sheng-keyboard-fix=0` skips it). It has to run from `/usr/libexec`: the system policy refuses `/private/var`. Confirmed |
-| 5 | More than 6 GB of memory | The bootstrap pool held 16 page tables and 8 GB needs up to 20; `salami-bootstrap-tables.patch` makes it 36, enough for 16 GB. More than 8 GB also needs the loader of `tools/loader`. 8 and 12 GB confirmed |
+| 5 | More than 6 GB of memory | The bootstrap pool held 16 page tables and 8 GB needs up to 20; `salami-bootstrap-tables.patch` makes it 36, enough for 16 GB. More than 8 GB also needs the loader of `tools/loader`. 8 and 12 GB confirmed. The default now asks for 14, not tried: the phone's 16 GB are two banks, 2 GB and the rest, and iOS needs one block. The loader takes less when 14 doesn't fit |
 | 7 | Wrong time after a restart | `SalamiClock.c` sets the time before launchd from the PMK8550 seconds counter plus an offset in `/private/var/db/salami-rtc-offset`, saved within 30 s of the network or the user setting the clock (`sheng-rtc=0` turns it off). The first boot, and one after erasing Data, start at a fixed date. Confirmed after a restart; a cold boot isn't tested |
+| 11 | File browser crashed on opening | iOS could not make a reference to `/`: the kernel's disk list gave the SystemOS volume the root volume's number, while its files report their own. `salami-union-mount-list.patch` puts the real number in the list. Confirmed |
 | 14 | Blank icons in Settings | iconservicesagent ran with `CI_ENABLE_METAL_GPU=0`, and iOS has no OpenGL ES to fall back on. `salami-icon-environment.patch` lets the boot choose: `sheng-icons=3` (default) without that variable, `2` software renderer, `1` as before. `package/IconCacheReset.c` clears the cache once per generation and renderer. Confirmed |
 | 15 | Other apps crashed at launch | Two causes. arm64 processes share the arm64e shared region with key 0, which must leave pointers unsigned (`salami-arm64-apps.patch`, `sheng-arm64-apps=0`: as before). Then AppSync's trust cache entry made installed apps platform tasks, which got them killed with EXC_GUARD (`salami-user-apps.patch`). Confirmed with Refractify. Apps that need FairPlay still can't run |
 | 16 | Lock Screen editor stuck | Customize: the port's wallpaper freeze parked every frame after the first. Posters now run at 30 fps instead (`AdrenoMetal/0003`, `wallpaper-freeze=1`: as before). "+": `sheng-lite` had disabled duetexpertd, which supplies the gallery (`sheng-gallery=0`: as before). Both confirmed. Watch the posters' memory |
 | 20 | Buttons, flashlight, vibration and slider all missing on one boot | ButtonProbe's setup failed silently and the rest waited for it. Cause unknown. Setup now retries for 5 s and logs `[buttons]`, and the others start regardless |
 | 21 | Green and black dashes in pictures, flicker | The CPU's drawing could still be in its cache when the GPU read the surface: `sys_dcache_flush` does nothing on iOS 27. The Metal frontend now cleans a changed surface first (`AdrenoMetal/0004`, `surface-clean=0` turns it off). Confirmed |
 | 22 | Refused video frames | 234 ordinary `420v` frames refused in 20 s, reason unknown. No flicker seen since #21 was fixed, but the log wasn't checked again. Refusals now appear in the iOS log ("NativeAdrenoMetal surface refused") |
-| 24 | Static in Refractify | Probably sound written late while the CPU decoded animated cover art. The reader stays 60 ms behind instead of 30 (`sheng-audio-lag`), and `[audio-ioa2] 10 s:` rows count holes, clipped frames and jumps. Confirmed gone |
+| 24 | Static in Refractify | Probably sound written late while the CPU decoded animated cover art. The reader stayed 60 ms behind instead of 30 (`sheng-audio-lag`; now more, #31), and `[audio-ioa2] 10 s:` rows count holes, clipped frames and jumps. Confirmed gone |
+| 25 | Power button left the screen black | CoreBrightness's timed fades never advance on this phone, so the fade on wake never reached the backlight. `BacklightMode.m` asks for the brightness without a fade (`unixnu-patches/0011`, `backlight-fade=1`: as before). Confirmed; the button needs a split-second hold. Why the fades stall is unknown |
+| 30 | Apps read the brightness as 0% | Not looked into; the test app read 70% on the next image |
+| 23, 29 | Video flickered to black, full screen froze the phone and closed the app | Video used up the memory: backboardd held 9 GB in 7669 regions (crash report 2026-12-29 00:16). Two faults in the Metal frontend, fixed together in `AdrenoMetal/0007`: a frame's second plane left its import in an autorelease pool that may never empty (`scripts/check-surface-pool-host.py`), and a surface counted as in use as long as its texture lived (now per command buffer, after AdrenoMetal 397283c07; `surface-use-command=0`: as before). Which one did it isn't known. Full screen also needed `AdrenoMetal/0006`, and copy-protected video `AdrenoMetal/0005` so that it doesn't black out the screen; its own picture stays blank. Confirmed. The iOS log has a "NativeAdrenoMetal surfaces:" line every ten seconds: "made" minus "released" should stay level |
+| 31 | Choppy sound for two seconds after it starts | Core Audio has a 24 MHz counter built in, and this phone has 19.2 MHz, so it dropped about ten buffers per start while it corrected itself. `text-fixup0` (built-in boot argument) changes the number (`text-fixup0=off`: as before), and `AudioProbe.cpp` then reports real time. `scripts/check-audio-start-host.py` models it. Confirmed |
 
 The flashlight had two causes as well: AVFlashlight wouldn't start without a camera service, and SpringBoard's sandbox refused `kern.salami_torch`. Both are
 fixed (`Flashlight.m`, `salami-user-apps.patch`), confirmed.

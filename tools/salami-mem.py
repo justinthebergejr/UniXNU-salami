@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""salami-mem.py payload.img GIB: sets the RAM window iOS gets (6 to 12 GiB) in the payload's device tree, without a rebuild.
+"""salami-mem.py payload.img GIB: sets the RAM window iOS gets (6 to 14 GiB) in the payload's device tree, without a rebuild.
 
 DarwinBoot reads /chosen "darwinboot-memory-size" from kernel.macho.adt; board.toml's owned_memory_size is what the build puts there.
 More than 6 GiB needs a kernel with patches/xnu-12377/salami-bootstrap-tables.patch. The setting is for the whole payload, not one
 menu entry: every entry loads the same device tree. An entry can ask for less with darwinboot-mem=N on its line, and above
 8 GiB the loader steps down 1 GiB at a time when there is no such block: both need the boot image of tools/loader.
+The phone's 16 GiB are two banks, 2 GiB at 0x80000000 and the rest above 0x880000000; the window is one block, so 14 is the most to ask for.
 """
 import os
 import struct
@@ -18,7 +19,7 @@ NAME = b'darwinboot-memory-size'
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ('6', '7', '8', '9', '10', '11', '12'):
+    if len(sys.argv) != 3 or sys.argv[2] not in ('6', '7', '8', '9', '10', '11', '12', '13', '14'):
         sys.exit(__doc__)
     image, size = sys.argv[1], int(sys.argv[2]) << 30
     env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC')

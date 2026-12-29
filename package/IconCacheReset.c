@@ -65,6 +65,9 @@ static unsigned stop_agent(void) {
     return stopped;
 }
 
+// The renderer the kernel gives the agent (sheng_icon_renderer of BootWatchdogPolicy.c and salami-icon-environment.patch): sheng-icons when the
+// boot line has it, 1 with salami-safe=1, else the built-in 3.
+unsigned icon_renderer(const char *line);
 // The value of a numeric boot argument, or fallback.
 static unsigned boot_number(const char *line, const char *name, unsigned fallback) {
     const size_t n = strlen(name);
@@ -73,12 +76,17 @@ static unsigned boot_number(const char *line, const char *name, unsigned fallbac
     return fallback;
 }
 
+unsigned icon_renderer(const char *line) {
+    return boot_number(line, "sheng-icons", boot_number(line, "salami-safe", 0) == 1 ? 1 : 3);
+}
+
+#ifndef ICON_CACHE_RESET_TEST
 int main(int argc, char **argv) {
     if (argc != 2 || !argv[1][0] || strlen(argv[1]) > 48) return 64;
     char line[1024] = {0}, generation[72];
     size_t length = sizeof line - 1;
     if (sysctlbyname("kern.bootargs", line, &length, NULL, 0) != 0) line[0] = 0;
-    snprintf(generation, sizeof generation, "%s-%u", argv[1], boot_number(line, "sheng-icons", 3));
+    snprintf(generation, sizeof generation, "%s-%u", argv[1], icon_renderer(line));
     const int forced = boot_number(line, "sheng-icon-reset", 0) == 1;
     char current[80] = {0};
     int fd = open(kMarker, O_RDONLY);
@@ -103,3 +111,4 @@ int main(int argc, char **argv) {
     close(fd);
     return rename(temp, kMarker) == 0 ? 0 : 1;
 }
+#endif

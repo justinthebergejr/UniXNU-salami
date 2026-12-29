@@ -152,10 +152,10 @@ kernel_args = [
   # salami milestone 2: S3908 on bit-banged I2C (package/TouchProbe.cpp, sheng-touch-chip=3908); contacts go to ShengHidInput.
   "sheng-touch=4", "sheng-touch-chip=3908", "sheng-touch-hid=1",
   "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1",
-  # Scaled presentation (unixnu-patches/GopFramebuffer, AdrenoMetal 0002): iOS draws 1320x2946 (440x982 points @3x, the panel's
-  # aspect at the iPhone 16 Pro Max width) and the GPU resamples each frame to the 1080x2412 scanout. 1320x2868 (the 16 Pro Max's own
-  # size) was tried for the keyboard layout loop and did not change it (2026-12-04). Drop both to draw 1:1.
-  "fb-logical-w=1320", "fb-logical-h=2946",
+  # Scaled presentation (unixnu-patches/GopFramebuffer, AdrenoMetal 0002): iOS draws 1320x2868 (440x956 points @3x, the 16 Pro Max's own
+  # screen) and the GPU resamples each frame to the 1080x2412 scanout, 2.7% taller. At 1320x2946, the panel's own aspect, apps left black
+  # bars at the top and bottom (2026-12-29). Drop both to draw 1:1.
+  "fb-logical-w=1320", "fb-logical-h=2868",
   # Radios, battery and USB, as on the reference board (same SoC wiring on salami: WCN7850 on PCIe0 with WL_EN gpio80, Bluetooth
   # on UART14 with BT_EN gpio81, ADSP battery manager over PMIC GLINK, DWC3). sheng-adsp=2 also starts the battery (BatteryProbe).
   # log-audio carries the [adsp] rows; the line has a 1000-byte limit, so log-input/display/gpu are off (add back when needed).
@@ -174,6 +174,26 @@ text_fixups = [
   "VirtualAudio,173350,801d0035,1f2003d5",
   "VirtualAudio,1464e0,81870054,1f2003d5",
   "VirtualAudio,31caac,f80a0994,000080d2",
+  # Bluetooth audio (sheng-bt-audio=1): when one of the plug-in's two accessory listeners fails, its error handler makes it again at once
+  # and without end (error 37, "Operation already in progress", 500 times a second in the December logs). These drop the two calls, so a
+  # listener that failed stays down; the first start (4c874, 4c894) is not touched. Read from 24A446's BTAudioHALPlugin.
+  "BTAudioHALPlugin,4e898,edf8ff97,1f2003d5",
+  "BTAudioHALPlugin,4e060,54fbff97,1f2003d5",
+  # The plug-in announced "hearing settings changed" ('spme') after every route change, changed or not. VirtualAudio answers with a new
+  # route ("System audio effects settings update"), and so on: 134 rebuilds, until audiomxd's 10 s watchdog killed it (phone log
+  # 2026-12-28 23:07 to 23:09). The setter still stores the value, and VirtualAudio can still read it; only the announcement goes
+  # (tail call to ret, after the frame is gone).
+  "BTAudioHALPlugin,3a104,46940014,c0035fd6",
+  # The AirPods' own volume. The plug-in offers "software volume" ('swsp') and VirtualAudio then told the AirPods to stay at full
+  # ("VA will drive SW volume"), but its software volume step is not there ("software volume command expired"), so they stayed at 100%
+  # (phone log 2026-12-28). HasProperty now answers no, and the volume that iOS already sends counts.
+  "BTAudioHALPlugin,5b70,00ed4439,00008052",
+  # The microphone and camera dot. With the iPhone's product-id (below) iOS takes this phone for one whose dot is drawn by secure hardware;
+  # SpringBoard then made a CASecureIndicatorLayer that QuartzCore refuses with an exception, and crashed until iOS restarted the phone
+  # (crash report 2026-12-29 00:50). SpringBoard's +_supportsSecureIndicator now answers no, and QuartzCore's CADeviceSupportsMedina stays
+  # no (its once block returns at once), so the ordinary dot is drawn, as without the product-id.
+  "dyld_shared_cache_arm64e.36,49b33d8,00816f39,00008052",
+  "dyld_shared_cache_arm64e.01,433f248,7f2303d5,c0035fd6",
 ]
 
 [payload.runtime]
@@ -280,6 +300,10 @@ artwork-display-gamut = "sRGB"
 thin-bezel = 1
 
 [adt.product.bytes]
+# The iPhone17,2's own product ID (Apple's DeviceTree.d94ap, 24A446). Without it MobileGestalt reports "invalid product id" and VirtualAudio
+# takes the phone for an unknown device: it makes no haptics device, com.apple.audio.hapticd stops, and each vibration an app asks for waits
+# six seconds (phone log 2026-12-29). sheng-product-id=0 removes it at boot (FuxiHapticsProbe.cpp).
+product-id = "4fcb57a0bb4e68fc2ae70383735295e2a9bc6919"
 # The screen's corner radius in points (u32 radius, u32 1): the profile's 62 is the iPhone 16 Pro Max's. The OnePlus 11's corners are
 # tighter, and with 62 an app's launch zoom left the wallpaper showing in all four corners (2026-12-04). 36 is a first estimate (about
 # 89 scanout pixels after the 1320 -> 1080 scaling); adjust until the zoom's corners meet the glass.

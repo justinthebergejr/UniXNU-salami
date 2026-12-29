@@ -18,7 +18,7 @@ can't make calls or use the camera.
 
 ## What works
 
-As of 28 December 2026, tested on one phone.
+As of 29 December 2026, tested on one phone.
 
 | | Feature | Good to know |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ As of 28 December 2026, tested on one phone.
 | ✅ | Graphics | Uses the phone's real GPU |
 | ✅ | Wi-Fi | Rejoins networks it knows. Home networks only: no work or school logins (802.1X) |
 | ✅ | Sound | Plays through the speakers. The volume is capped to protect them |
-| ⚠️ | Bluetooth | AirPods and mice pair from Settings. **No sound over Bluetooth**, and opening an AirPods case nearby doesn't bring up the pairing card |
+| ⚠️ | Bluetooth | AirPods play, with volume, noise cancellation and transparency. Opening the case nearby doesn't bring up the pairing card |
 | ✅ | Alert slider | Top rings, middle vibrates, bottom is silent |
 | ✅ | Flashlight | From Control Center, with adjustable brightness |
 | ✅ | Brightness, volume buttons, keyboard | |
@@ -34,11 +34,11 @@ As of 28 December 2026, tested on one phone.
 | ✅ | USB to a Mac | The Mac sees an iPhone |
 | ✅ | Lock Screen customization | |
 | ⚠️ | Apps | You can install app files (IPAs) from a Mac. Apps downloaded from the App Store don't run |
-| ⚠️ | Vibration | The alert slider vibrates. Taps in the rest of iOS are untested |
-| ⚠️ | Power button | Turns the screen off, but it may not come back on. [A fix is written but untested](docs/known-issues.md#25-the-power-button-leaves-the-screen-black) |
+| ⚠️ | Vibration | Works for the alert slider, iOS itself, and ringtone and long vibrations in apps. Short taps in apps don't yet |
+| ✅ | Power button | Hold it for a split second |
 | ⚠️ | Shutting down | Used to crash at the very end, after saving. The fix is untested |
-| ❌ | Copy-protected video | Some music videos turn the whole screen black. Swipe up to get out |
-| ❌ | Files app | Crashes when opened |
+| ✅ | Video | Full screen too. Copy-protected video stays blank |
+| ✅ | Files app | |
 | ❌ | Calls, texts, mobile data | No driver for the modem yet |
 | ❌ | Camera | |
 | ❌ | AirDrop | |
@@ -97,19 +97,17 @@ If you made the [12 GB boot image](docs/install.md#more-memory-optional), use `.
 
 **Go back to Android.** Restart the phone.
 
-**Avoid the black screen.** Until the power button fix is confirmed, set *Settings > Display & Brightness > Auto-Lock* to *Never* and leave
-the power button alone. If the screen goes black and stays black, restart the phone.
-
 **Pick another entry in the boot menu** if something misbehaves. It appears for five seconds while starting:
 
 | Entry | Use it when |
 | --- | --- |
 | iOS | Always, unless you need one of the others |
-| iOS (8GB) | iOS doesn't start with more memory |
-| iOS + Bluetooth audio (test) | You want to try Bluetooth sound. It may slow iOS down |
-| iOS - redraw all icons | Icons are blank or wrong |
+| iOS (8GB), iOS (12GB) | iOS doesn't start, or misbehaves, with the most memory |
+| iOS - old screen size | The picture or touch is off. Some apps then have black bars |
+| iOS - no Bluetooth audio | iOS is slow, or the keyboard is missing |
+| iOS - no app vibration | The Home Screen keeps restarting, or sound got worse |
+| iOS + all Apple services (test) | You want to see if something missing, such as the AirPods card, appears. It may be slow |
 | iOS - old video and sound path | Pictures or sound got worse after an update |
-| iOS - icons drawn in software | Icons are still wrong after redrawing them |
 | iOS - no iPhone sound | Sound causes trouble |
 | iOS - without the new features | Nothing else starts |
 

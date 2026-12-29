@@ -4,11 +4,14 @@
 // From UniXNU's QcomPmicHaptics (f215329). Boot argument sheng-haptics (default 1; 0 off, 2 also plays a test at boot).
 // kern.salami_haptic: a write of 1..1000 plays one tap of that strength; SpringBoard's own feedback uses it (AppSync's Haptics.m).
 // sheng-ui-haptics=0 refuses it and leaves the slider's taps.
+// sheng-ios-haptics (default 1): tell iOS that the phone has a vibration motor (declareMotor); 0 = apps see none.
 // Exports QcomPmicHapticsActuatorOps for NativeIOA2Audio / iOS 27 CoreHaptics Actuator.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/vm_param.h>
@@ -26,6 +29,7 @@ extern "C" {
 // [5] is_hv | clamp_5v << 1 | fault << 8, [6] taps_ok, [7] pulses_ok, [8] errors, [9] last_rc
 extern "C" { volatile int32_t native_haptics_stats[10]; }
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms);
+extern "C" int fuxi_haptics_tap(uint32_t strength_milli);
 extern "C" int native_ioa2_audio_publish_actuator_ops(const void *ops,
                                                       bool publish_ahs_ready,
                                                       const char *manufacturer);
@@ -58,6 +62,7 @@ Request gReq;
 uint64_t gStopDeadline;
 int gMode = 1;
 bool gQuiet;
+bool gIosTaps;   // iOS plays its own taps (sheng-ios-taps, default 1), so AppSync's stand-in for SpringBoard's (kern.salami_haptic) is off
 QcomPmicHapticsActuator gActuator;
 QcomPmicHapticsActuatorOps gActuatorOps;
 
@@ -112,6 +117,12 @@ int actuatorSetStream(void *, uint32_t amp, uint32_t dur_ms) {
     return fuxi_haptics_set(amp, dur_ms);
 }
 
+int actuatorPlayTap(void *, uint32_t strength_milli) {
+    static uint32_t count;
+    if (++count <= 40u || !(count & 63u)) printf("[fuxi-haptics] iOS tap %u strength %u\n", count, strength_milli);
+    return fuxi_haptics_tap(strength_milli);
+}
+
 void syncStats(int last_rc) {
     native_haptics_stats[4] = (static_cast<int32_t>(gDev.cfg_rev2) << 8) | gDev.ptn_rev2;
     native_haptics_stats[5] = static_cast<int32_t>(gDev.is_hv | (gDev.clamp_5v << 1) | (static_cast<uint32_t>(gDev.last_fault) << 8));
@@ -127,6 +138,54 @@ void fail(int step, int rc) {
     printf("[fuxi-haptics] init failed step=%d rc=%d apid=(%d/%d,%d/%d,%d/%d) rev=(%#x,%#x)\n",
            step, rc, gApid[0], gOwner[0], gApid[1], gOwner[1], gApid[2], gOwner[2],
            gDev.cfg_rev2, gDev.ptn_rev2);
+}
+
+// sheng-product-id=0: iOS runs without its product ID, as before 2026-12-29 (board.toml has the reason for it). Also without a motor.
+void applyProductId() {
+    int enabled = 1;
+    PE_parse_boot_argn("sheng-product-id", &enabled, sizeof enabled);
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    if (!product) return;
+    if (!enabled) product->removeProperty("product-id");
+    printf("[salami] product-id %s\n", product->getProperty("product-id") ? "set" : "absent");
+    product->release();
+}
+
+// iOS takes the motor from the device tree: MobileGestalt's closed-loop answer is what CoreHaptics' supportsHaptics gives to apps. The values
+// are those of Apple's own tree for this model (DeviceTree.d94ap, 24A446: /product/haptics and /product/audio). Written here, and not in
+// board.toml, so that a motor that did not answer is never declared: with it iOS waits for the haptic firmware (AHSFirmwareReadyNotifier).
+bool declareMotor() {
+    int enabled = 1;
+    PE_parse_boot_argn("sheng-ios-haptics", &enabled, sizeof enabled);
+    if (!enabled) return false;
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    if (!product) return false;
+    IORegistryEntry *node = IORegistryEntry::fromPath("/product/haptics", gIODTPlane);
+    bool ok = node != nullptr;
+    if (!node) {
+        // An IOService, as IODeviceTreeSupport makes its entries: the app sandbox lets MobileGestalt read closed-loop from that class only
+        // (phone log 2026-12-28: "deny(1) iokit-get-properties iokit-class:IORegistryEntry property:closed-loop").
+        node = new IOService;
+        if (node && node->init()) {
+            node->setName("haptics");
+            ok = node->attachToParent(product, gIODTPlane);
+        }
+    }
+    if (ok) {
+        uint32_t one = 1, two = 2;
+        node->setProperty("closed-loop", &one, sizeof one);
+        node->setProperty("supports-3rd-party-haptics", &one, sizeof one);
+        node->setProperty("power-control-features", &two, sizeof two);
+        if (IORegistryEntry *audio = IORegistryEntry::fromPath("/product/audio", gIODTPlane)) {
+            uint32_t instant[2] = {0x6d6, 0x1db0}, tenth[2] = {0x1f4, 0xeef};
+            if (!audio->getProperty("actuator-cpms-bgd_inst")) audio->setProperty("actuator-cpms-bgd_inst", instant, sizeof instant);
+            if (!audio->getProperty("actuator-cpms-bgd_100ms")) audio->setProperty("actuator-cpms-bgd_100ms", tenth, sizeof tenth);
+            audio->release();
+        }
+    }
+    OSSafeReleaseNULL(node);
+    product->release();
+    return ok;
 }
 
 void workerThread(void *, wait_result_t) {
@@ -181,7 +240,16 @@ void workerThread(void *, wait_result_t) {
     if (PE_parse_boot_argn("sheng-audio-hal", &hal, sizeof hal) && hal == 3) {
         const int pub_rc = native_ioa2_audio_publish_actuator_ops(
             qcom_pmic_haptics_actuator_ops(), true, "Apple");
-        printf("[fuxi-haptics] early actuator publish rc=%d\n", pub_rc);
+        const bool declared = pub_rc == 0 && declareMotor();
+        int taps = 1;
+        PE_parse_boot_argn("sheng-ios-taps", &taps, sizeof taps);
+        IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+        if (declared && taps && product && product->getProperty("product-id")) {
+            gActuator.play_tap = actuatorPlayTap;
+            __atomic_store_n(&gIosTaps, true, __ATOMIC_RELEASE);
+        }
+        OSSafeReleaseNULL(product);
+        printf("[fuxi-haptics] early actuator publish rc=%d, declared to iOS=%d\n", pub_rc, declared);
     }
 
     if (gMode >= 2) {
@@ -269,13 +337,14 @@ extern "C" const QcomPmicHapticsActuatorOps *qcom_pmic_haptics_actuator_ops(void
 extern "C" void fuxi_haptics_probe(void) {
     static bool started = false;
     if (started) return;
+    started = true;
+    applyProductId();
     int mode = 1;
     PE_parse_boot_argn("sheng-haptics", &mode, sizeof(mode));
     if (mode <= 0) {
         native_haptics_stats[0] = 0;
         return;
     }
-    started = true;
     gMode = mode;
     (void)qcom_pmic_haptics_actuator_ops();
     gLock = IOLockAlloc();
@@ -351,7 +420,7 @@ static int hapticSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
         PE_parse_boot_argn("sheng-ui-haptics", &value, sizeof value);
         allowed = value != 0;
     }
-    if (!allowed || !gLock) return 6;  // ENXIO: off
+    if (!allowed || !gLock || __atomic_load_n(&gIosTaps, __ATOMIC_ACQUIRE)) return 6;  // ENXIO: off
     int value = __atomic_load_n(&native_haptics_stats[0], __ATOMIC_ACQUIRE) >= 3;  // read: 1 = the motor is ready
     const int rc = sysctl_handle_int(oidp, &value, 0, req);
     if (rc || !req->newptr) return rc;

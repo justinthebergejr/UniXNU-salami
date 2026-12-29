@@ -1,0 +1,16 @@
+salami: lists AdrenoMetal bridge patch 0031.
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -74,7 +74,10 @@
+     '0029-latency-stage-selection.patch',
+     # Spare image blocks have no byte limit (they age, go when a block cannot be made and on memory pressure), and the room keeper takes
+     # a spare block before it makes a new one: the limit freed spares the render server made again within seconds, each a fresh wiring.
+-    '0030-spare-image-blocks-give-room.patch']]
++    '0030-spare-image-blocks-give-room.patch',
++    # iOS's landscape updates of the upright screen (2946x1320 into 1320x2946): a quarter turned plane needs the row it stores, not the
++    # texture's own.
++    '0031-quarter-turned-planes-at-their-stored-row.patch']]
+ 
+ 
+ def git_tree(*steps):

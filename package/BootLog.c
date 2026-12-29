@@ -1633,7 +1633,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_mic_stats[12], native_mic_stats[13], native_mic_stats[14], native_mic_stats[15]);
     at = put(out, at, cap, row, sizeof row);
     if (&native_mic_capture && native_mic_capture[0]) {
-      snprintf(row, sizeof row, "[mic capture] st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d", native_mic_capture[0],
+      snprintf(row, sizeof row, "[mic capture] st=%d status=%d starts=%d back=%d bytes=%d peak=%d refused=%d resyncs=%d", native_mic_capture[0],
                native_mic_capture[1], native_mic_capture[2], native_mic_capture[3], native_mic_capture[4], native_mic_capture[5],
                native_mic_capture[6], native_mic_capture[7]);
       at = put(out, at, cap, row, sizeof row);

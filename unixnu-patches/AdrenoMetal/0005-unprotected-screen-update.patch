@@ -1,0 +1,74 @@
+salami: a copy-protected video no longer makes the whole screen protected (black). Known issues #23.
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -114,14 +114,15 @@
+     uintptr_t debugOptions;        // _ca_debug_options; +128 CA_FORCE_FP16_FRAMEBUFFER, +156 CA_ALLOW_EDR_MIRRORING
+     uintptr_t virtualized;         // the device-is-virtualized byte
+     uintptr_t virtualizedKey;      // the constant CFString naming it
++    uintptr_t protectedBranch;     // the `b.eq` of CA::Render::Update::add_context past marking the update protected; 0: not looked up
+ };
+ static const QuartzCoreSites kQuartzCoreSites[] = {
+     // iPadOS 27.0.1 24A446 (iPad17,1-4) CE33B2BA-2EBB-3B58-A04E-1953E12112AE
+     {{0xce, 0x33, 0xb2, 0xba, 0x2e, 0xbb, 0x3b, 0x58, 0xa0, 0x4e, 0x19, 0x53, 0xe1, 0x21, 0x12, 0xae},
+-     0x1846dce88, 0x184461928, 0x1e7020fc0, 0x1e702116c, 0x1e701bdd9, 0x1e9021680},
++     0x1846dce88, 0x184461928, 0x1e7020fc0, 0x1e702116c, 0x1e701bdd9, 0x1e9021680, 0},
+     // iOS 27.0.1 24A446 (iPhone17,2) 1892D244-891C-3C95-A09A-2810410FDCF8
+     {{0x18, 0x92, 0xd2, 0x44, 0x89, 0x1c, 0x3c, 0x95, 0xa0, 0x9a, 0x28, 0x10, 0x41, 0x0f, 0xdc, 0xf8},
+-     0x1846dce88, 0x184461928, 0x1e7024fc0, 0x1e702516c, 0x1e701fdd9, 0x1e9025680},
++     0x1846dce88, 0x184461928, 0x1e7024fc0, 0x1e702516c, 0x1e701fdd9, 0x1e9025680, 0x184446efc},
+ };
+ // The running cache's entry and its slide, or null: then nothing is read or written by address. A candidate's slide comes from
+ // CARenderServerStart; the cache header at the slid 0x180000000 must then carry dyld's magic and that entry's UUID.
+@@ -163,21 +164,29 @@
+     const size_t length = strlen(key);
+     return at && (at[length] == 0 || at[length] == ' ');
+ }
+-[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {
++// Replaces one instruction, only when the expected one is there. The result is base | 0 unreadable, 1 other instruction, 2 patched (also
++// before), 0x11 to 0x13 a failed stage.
++[[maybe_unused]] static unsigned patchInstruction(uintptr_t site, uint32_t expected, uint32_t wanted, unsigned base) {
+     uint32_t word = 0;
+-    if (!readTask(site, &word, sizeof word)) return 0x6E40;
+-    if (word == 0xd503201f) return 0x6E42;
+-    if (word != 0x37000608) return 0x6E41;
++    if (!readTask(site, &word, sizeof word)) return base;
++    if (word == wanted) return base | 2;
++    if (word != expected) return base | 1;
+     const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
+-    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51;
+-    const uint32_t nop = 0xd503201f;
+-    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof nop) == KERN_SUCCESS;
++    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return base + 0x11;
++    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&wanted, sizeof wanted) == KERN_SUCCESS;
+     const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
+-    sys_icache_invalidate((void *)site, sizeof nop);
+-    if (!wrote) return 0x6E52;
+-    if (!restored) return 0x6E53;
+-    return 0x6E42;
++    sys_icache_invalidate((void *)site, sizeof wanted);
++    if (!wrote) return base + 0x12;
++    if (!restored) return base + 0x13;
++    return base | 2;
+ }
++[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {return patchInstruction(site, 0x37000608, 0xd503201f, 0x6E40);}
++// One protected layer (copy-protected video) makes CoreAnimation mark the whole update protected: Update::add_context (24A446 iPhone17,2
++// 0x184446efc, `b.eq` 0x184446f18) stores the layers' protection options in the update, begin_update then allocates the screen from protected
++// memory, which has no CPU mapping here, and the whole screen went black. The branch is made unconditional, so the screen's buffers stay
++// ordinary ones. The layer keeps its own protected mark and its picture is still refused (NativeBridgeMetalFrontend.mm, surfaceProtection):
++// the video stays blank, the rest is drawn. protected-screen=0 turns both off. Marks 0x6E60 to 0x6E62, 0x6E71 to 0x6E73.
++[[maybe_unused]] static unsigned patchProtectedUpdate(uintptr_t site) {return patchInstruction(site, 0x540000e0, 0x14000007, 0x6E60);}
+ // Every process other than the render server: the same runtime on its own connection, with none of the render server's threads (no
+ // display hand-off, telemetry, benchmark or cache export). Its shader cache lives in its own cache or temp directory.
+ // The reason a client's device failed, as a text line the driver keeps per process (the render server's report row is rewritten every ten seconds):
+@@ -449,6 +458,11 @@
+             gpu->mark(writeTask(sites->debugOptions + 156 + slide, &off, sizeof off) ? 0x6E03 : 0x6EF3);
+             if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1"))
+                 gpu->mark(patchFramebufferBranch(sites->framebufferBranch + slide));
++            if (!strcmp(getprogname(), "backboardd") && sites->protectedBranch && !bootArgSet("protected-screen=0")) {
++                const unsigned result = patchProtectedUpdate(sites->protectedBranch + slide);
++                gpu->mark(result);
++                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal protected update branch: 0x%x (0x6e62 is patched)", result);
++            }
+             // What framebuffer_pixel_format reads in the render server, once the desktop has started (other processes draw no
+             // framebuffer): 0x6E20 | 1 headroom override 1, 2 threshold above 1, 4 CA_FORCE_FP16_FRAMEBUFFER (_ca_debug_options
+             // 0x1e702116c + 128), 8 CA_ALLOW_EDR_MIRRORING (+ 156), 0x10 the device-is-virtualized byte (0x1e701bdd9).

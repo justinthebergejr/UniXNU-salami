@@ -16,7 +16,7 @@ own README is kept as [README-aston.md](../README-aston.md).
 image's ramdisk, so `SalamiPayloadDxe` reads the kernel and boot menu from the `unixnu` partition instead. That partition also holds the OS and SystemOS
 images, checked against Apple's signed policies, and iOS's 14 GiB Data volume.
 
-iOS draws 1320x2946 (440x982 points, the 16 Pro Max width) and the GPU scales it to the 1080x2412 scanout.
+iOS draws 1320x2868 (440x956 points, the 16 Pro Max's screen) and the GPU scales it to the 1080x2412 scanout.
 
 ## Boot switches and packages
 
@@ -24,11 +24,11 @@ iOS draws 1320x2946 (440x982 points, the 16 Pro Max width) and the GPU scales it
   `PE_builtin_boot_args` (`package/BootWatchdogPolicy.c`): `appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4
   sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 ...`. An argument on the boot line wins, so `name=0` there turns one off.
 - **Boot menu switches.** `tools/deploy.sh` runs `tools/salami-menu.py`, which adds diagnostic entries for the same image.
-  *iOS* has everything on; *iOS (8GB)* is the same with 8 GiB; *redraw all icons* clears the icon cache on that boot
-  (`sheng-icon-reset=1`); *icons drawn in software* is `sheng-icons=2`; *no iPhone sound* is `sheng-audio-hal=0`; *without the new
-  features* turns the sound, vibration, slider, flashlight, shutdown fix, icon fix, picture fixes and 12 GiB off; *old video and sound path* turns
-  off the picture fixes and the longer sound delay. Without an entry, for the boot line:
-  `sheng-touch-geni=1` (QUP1 SE4 FIFO I²C with GPIO fallback), `sheng-salami-pmic=1` (PMIC probe), `sheng-audio-tfa=0`, `sheng-store=1`.
+  *iOS* has everything on; *iOS (8GB)* and *iOS (12GB)* are the same with less memory; *old screen size* is `fb-logical-h=2946`; *no Bluetooth audio* is
+  `sheng-bt-audio=0`; *no app vibration* is `sheng-ios-haptics=0 sheng-product-id=0`; *all Apple services* drops `sheng-lite=1`, so no background service is turned off; *no iPhone sound* is `sheng-audio-hal=0`; *without the new
+  features* turns the sound, vibration, slider, flashlight, shutdown fix, icon fix, picture fixes, Bluetooth audio and extra memory off; *old video and sound path* turns
+  off the picture fixes and Core Audio's 19.2 MHz clock. Without an entry, for the boot line:
+  `sheng-icon-reset=1` (clear the icon cache once), `sheng-icons=2` (icons drawn in software), `sheng-touch-geni=1` (QUP1 SE4 FIFO I²C with GPIO fallback), `sheng-salami-pmic=1` (PMIC probe), `sheng-audio-tfa=0`, `sheng-store=1`.
 - **AppSync** (UniXNU `scripts/appsync`) is on for its `BacklightMode.m`: with `vmm-present`, CoreBrightness otherwise selects
   VMBLControl and drops every brightness request. It is pinned to the iPadOS binaries; `UNIXNU_APPSYNC_LEARN=1`
   (`unixnu-patches/0005`, set by `tools/build-local.sh`) takes the iPhone17,2 ones of the same build and prints their hashes.
@@ -41,15 +41,15 @@ iOS draws 1320x2946 (440x982 points, the 16 Pro Max width) and the GPU scales it
   `scripts/fetch-aston-drivers.sh`. A worktree prepared before a patch was added needs it applied by hand (or a fresh `--setup`).
 
 - **Hardware switches** (built in; `name=0` on the boot line turns one off): `sheng-adsp=2` battery and charging, `sheng-backlight=2` brightness,
-  `sheng-audio-hal=3` iOS sound, `sheng-flash` flashlight (holding both volume buttons for 0.6 s also lights it), `sheng-haptics` vibration,
-  `sheng-slider` alert slider (`sheng-slider=2` is OnePlus's order), `sheng-rtc=1` clock.
+  `sheng-audio-hal=3` iOS sound, `sheng-flash` flashlight (holding both volume buttons for 0.6 s also lights it), `sheng-haptics` vibration, `sheng-ios-haptics` the motor declared to apps,
+  `sheng-ios-taps` short vibrations as motor taps, `sheng-product-id` the iPhone's product ID (VirtualAudio needs it), `text-fixup0` Core Audio's clock (`text-fixup0=off`), `surface-use-command` video frames let go per command, `sheng-render-va` the extended address space for backboardd, `sheng-slider` alert slider (`sheng-slider=2` is OnePlus's order), `sheng-rtc=1` clock.
 
 ## Hardware
 
 | Part | OnePlus 11 (test phone) |
 | --- | --- |
 | SoC, RAM, storage | SM8550-AB, 16 GiB, UFS 4.0 |
-| Panel | Samsung AMB670YF07, 1440x3216, behind a Pixelworks iris bridge (the firmware framebuffer is 1080x2412) |
+| Panel | Samsung AMB670YF07, 1440x3216, the firmware framebuffer is 1080x2412. OnePlus's 22811 files describe a Pixelworks Iris bridge; the CPH2451 (project 22861) has none, according to this phone's SteamOS port. The kernel only uses the framebuffer |
 | Touch | Synaptics S3908, TouchComm v1, I2C 0x4B on gpio44 SDA / gpio45 SCL; reset gpio24, ATTN gpio25, AVDD gpio10, VCC ldob4 |
 | GPU | Adreno 740; ZAP `/vendor/firmware/a740_zap.mbn`, 12088 bytes, sha256 `d099257a…` |
 | Keys | PMK8550 PON (power), PM8550 GPIO (volume) |
@@ -111,6 +111,13 @@ It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread s
 It checks Mach-O loading and the Android library's JNI entry point in the app process.
 
 ## What a deploy writes
+
+`tools/build-local.sh` compares the UniXNU worktree with `unixnu-patches/` before each build and stops when a patch is missing or an edit has no patch
+(`--verify-patches` only checks; `SALAMI_PATCH_CHECK=0` builds anyway). `tools/deploy.sh` prints the length of every menu entry's boot line; 1000 bytes is the limit.
+
+`testapp/build.sh --install` puts *Salami Test* on the phone: automatic checks plus a page for the microphone, sound, Bluetooth, vibration, sensors, video,
+smoothness and files. It signs with a wildcard profile already on the Mac. Its results are in `Documents/report.txt`:
+`afcclient --documents org.unixnu.salami.test get /Documents/report.txt report.txt`.
 
 `tools/deploy.sh` builds the kernel and payload (`tools/build-local.sh`), packs the root image (OS, SystemOS, both `.vroot` tables and the payload), waits
 for recovery, writes the changed parts of `unixnu`, verifies them by hash and boots. The changed parts are the manifest and everything from the first data

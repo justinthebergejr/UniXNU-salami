@@ -31,6 +31,7 @@
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengGpr.h"
+#include "FuxiAudioCapture.h"
 #include "ShengAudioReach.h"
 #include "ShengCs35l43.h"
 #include "SalamiTfa9873.h"
@@ -67,6 +68,7 @@ extern "C" {volatile uint32_t native_audio_amps[CS35_AMPS][4];}
 // id registers, [10] TX macro MCLK control, [11] VA macro MCLK control, [12] master interrupt status, [13] component parameters,
 // [14] reads that timed out, [15] ms the stage took
 extern "C" {volatile int32_t native_mic_stats[16];}
+extern "C" {volatile int32_t native_mic_capture[8];}   // see micStream
 // After the TX master start: TX macro 0x0/0x4/0x8/0x90, VA macro 0x0/0x4/0x80, master 0x4/0x18/0x1044/0x104c/0x5060/0x5064/0x5000, the TX
 // SoundWire clock pin configuration, the slew register
 extern "C" {volatile uint32_t native_mic_regs[16];}
@@ -186,6 +188,11 @@ struct Audio {
     bool micReady, capturing;
     uint64_t capNext, capDone, capPos;   // capture periods asked and returned; the timeline frame the next captured sample goes to
     uint32_t capInFlight;
+    // The iPhone's microphone (HPMic of NativeIOA2Audio): brought up at its first use, muted in the TX macro while no one records.
+    Region txMacro;
+    FuxiCapStream cap;
+    uint32_t micEpoch, micTries;
+    uint64_t micAnchor;
 };
 Audio gAudio;
 
@@ -775,7 +782,6 @@ void stopOutput() {
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
 
-extern "C" {extern volatile int32_t native_mic_capture[8];}
 // Asks the DSP to fill capture period n.
 bool askCapture(uint64_t n) {
     uint8_t b[GPR_MAX_PACKET];
@@ -799,6 +805,7 @@ void startInput() {
     gAudio.capNext = gAudio.capDone = 0;
     gAudio.capInFlight = 0;
     gAudio.capturing = true;
+    wr32(gAudio.txMacro.va, 0x400, rd32(gAudio.txMacro.va, 0x400) & ~0x10u);   // unmute
     while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
     __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 8);
@@ -807,6 +814,7 @@ void startInput() {
 void stopInput() {
     if (!gAudio.capturing) return;
     gAudio.capturing = false;
+    wr32(gAudio.txMacro.va, 0x400, rd32(gAudio.txMacro.va, 0x400) | 0x10u);
     uint8_t b[GPR_MAX_PACKET];
     for (uint32_t sg : kMicDown) command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP);
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
@@ -814,7 +822,7 @@ void stopInput() {
 }
 
 // A returned capture buffer goes to the capture ring at the capture position. The DSP fills a buffer with whole frames of its own and may
-// return fewer bytes than asked, from an offset into the buffer (i514: 956.6 bytes on average for 960); only those samples are taken, and
+// return fewer bytes than asked (i514: 956.6 bytes on average for 960); only those samples are taken, and
 // the position advances by them. Copying whole periods put a few stale samples into every short one: the clicks of the recordings.
 void captured(const ArAnswer &a) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
@@ -840,16 +848,18 @@ void captured(const ArAnswer &a) {
 // plug-in. Its rings run on the time of the device's start; the pump follows UniXNU-fuxi's: play kReadLag frames behind that time, keep
 // six periods at the DSP, report their progress as the device's clock, set the position back after a stall of more than 40 ms.
 // salami: no speaker protection algorithm runs, so everything is played at least 12 dB down (sheng-audio-cap, in steps of 6 dB). Both
-// amplifiers play the receiver's stream too. The microphone stays silent until the capture path is up.
-// salami: the lag is 2880 frames (60 ms; sheng-audio-lag, 1440 to 2880). The audio server writes at most 192 + 2 * 2048 frames ahead, so the
-// ring's 8192 hold it. What reaches the reader is measured (Ioa2Meter) and printed every ten seconds of sound that had a fault.
+// amplifiers play the receiver's stream too. The microphone stays silent until an app records (startMic).
+// salami: the lag is 4800 frames behind the start's real time (sheng-audio-lag, 1440 to 4800). On this 19.2 MHz counter the clock that iOS is
+// given falls 2560 frames behind real time in the first 0.6 s (native_ioa2_config_set_slew_19_2mhz), so 2240 are left; at 2880 it was 320, and
+// each start had about ten holes (phone log 2026-12-28 23:38: "holes=10 longest=1400"). The audio server writes at most 192 + 2 * 2048 frames
+// ahead, so the ring's 8192 hold it from the first period on (scripts/check-audio-start-host.py). What reaches the reader is measured (Ioa2Meter) and printed every ten seconds of sound that had a fault.
 #include "Ioa2Meter.h"
 constexpr uint32_t kIoa2InFlight = 6;
-uint32_t kReadLag = 2880;
+uint32_t kReadLag = 4800;
 Ioa2Meter gIoa2Meter;
 struct Ioa2 {
     NativeIOA2SharedState *st;
-    uint32_t route, epoch, paced, cap;
+    uint32_t route, epoch, paced, cap, mic;
     uint64_t anchor, readPos, lastDone, pacedTicks;
     bool active, latched, fadeIn, fadeOut;
 } gIoa2;
@@ -962,28 +972,133 @@ void startIoa2(uint32_t route) {
     if (gAudio.tfa) powerUpAmps();     // they wait for the bit clock
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }
+// ---- the iPhone's microphone ----
+// NativeIOA2Audio's HPMic says when iOS records (mic_running); only then do the DSP's capture graphs run. Stream checks, drift and the ring are
+// UniXNU-fuxi's (FuxiAudioCapture.h). sheng-audio-mic=0: iOS keeps the microphone it lists, and it stays silent.
+bool micBringUp();
+uint32_t micToken() {if (++gAudio.token == 0) gAudio.token = 1; return gAudio.token;}
+void syncMic() {
+    gAudio.micEpoch = __atomic_load_n(&gIoa2.st->input_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t anchor = __atomic_load_n(&gIoa2.st->mic_anchor_host, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    gAudio.micAnchor = anchor ? anchor : now;
+    if (gIoa2.st->mic_ring) memset(gIoa2.st->mic_ring, 0, NATIVE_IOA2_RING_FRAMES * sizeof(int16_t));
+    gAudio.capPos = framesSince(gAudio.micAnchor, now);
+}
+void askMic() {
+    uint8_t b[GPR_MAX_PACKET];
+    while (gAudio.capturing && gAudio.cap.pending < kInFlight) {
+        const uint32_t token = micToken();
+        uint32_t slot = 0;
+        if (!fuxi_cap_reserve(&gAudio.cap, token, &slot)) return;
+        if (!send(b, ar_read(b, sizeof b, kPort, token, gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes))) {
+            fuxi_cap_cancel(&gAudio.cap, slot);
+            return;
+        }
+    }
+}
+void stopMicGraphs() {
+    uint8_t b[GPR_MAX_PACKET];
+    for (uint32_t sg : kMicDown) command(ar_graph_command(b, sizeof b, kPort, micToken(), AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP);
+}
+void startMic() {
+    if (gAudio.capturing || gAudio.micTries >= 3) return;
+    if (!gAudio.micReady && !micBringUp()) {
+        ++gAudio.micTries;
+        printf("[audio-mic] not up (try %u): codec stage %d, stream stage %d, DSP %#x, bus %#x\n", gAudio.micTries, native_mic_stats[0],
+               native_mic_capture[0], native_mic_stats[1], native_mic_stats[5]);
+        return;
+    }
+    uint8_t b[GPR_MAX_PACKET];
+    fuxi_cap_retire(&gAudio.cap);
+    bool ok = true;
+    for (uint32_t sg : kMicUp) ok = ok && command(ar_graph_command(b, sizeof b, kPort, micToken(), AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE);
+    for (uint32_t sg : kMicUp) ok = ok && command(ar_graph_command(b, sizeof b, kPort, micToken(), AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START);
+    if (!ok || !fuxi_cap_begin(&gAudio.cap, gAudio.dspAddr + kCapOffset, kCapBytes, kCapSlots, gAudio.handle, AR_IID_CAP_SHMEM)) {
+        ++gAudio.micTries;
+        stopMicGraphs();
+        printf("[audio-mic] the DSP refused to record, status %#x\n", native_audio_stats[1]);
+        return;
+    }
+    gAudio.micTries = 0;
+    syncMic();
+    gAudio.capturing = true;
+    wr32(gAudio.txMacro.va, 0x400, rd32(gAudio.txMacro.va, 0x400) & ~0x10u);
+    askMic();
+    native_mic_capture[2] = native_mic_capture[2] + 1;
+    printf("[audio-mic] recording %d\n", native_mic_capture[2]);
+}
+void stopMic() {
+    if (!gAudio.capturing) return;
+    wr32(gAudio.txMacro.va, 0x400, rd32(gAudio.txMacro.va, 0x400) | 0x10u);
+    gAudio.capturing = false;
+    fuxi_cap_retire(&gAudio.cap);
+    stopMicGraphs();
+    printf("[audio-mic] stopped: periods=%d last peak=%d refused=%d resyncs=%d\n", native_mic_capture[3], native_mic_capture[5],
+           native_mic_capture[6], native_mic_capture[7]);
+}
+void micPeriod(const ArAnswer &a) {
+    uint32_t slot = 0;
+    const int result = fuxi_cap_complete(&gAudio.cap, &a, &slot);
+    native_mic_capture[6] = (int32_t)gAudio.cap.rejected;
+    if (!result) return;
+    if (result < 0) native_mic_capture[1] = (int32_t)a.status;
+    const uint32_t count = result < 0 ? 0 : a.data_bytes / 2 < kPeriodFrames ? a.data_bytes / 2 : kPeriodFrames;
+    if (count && gIoa2.st->mic_ring) {
+        int16_t samples[kPeriodFrames];
+        memcpy(samples, gAudio.bufferVa + kCapOffset + slot * kCapBytes + a.offset, count * 2);
+        if (__atomic_load_n(&gIoa2.st->input_epoch, __ATOMIC_ACQUIRE) != gAudio.micEpoch) syncMic();
+        const uint64_t now = mach_absolute_time();
+        int moved = 0;
+        const uint64_t at = fuxi_cap_resync(gIoa2.st->mic_ring, NATIVE_IOA2_RING_FRAMES, gAudio.capPos, framesSince(gAudio.micAnchor, now), count,
+                                            FUXI_CAP_DRIFT_MAX_FRAMES, &moved);
+        native_mic_capture[7] = native_mic_capture[7] + moved;
+        for (uint32_t i = 0; i < count; ++i) gIoa2.st->mic_ring[(at + i) % NATIVE_IOA2_RING_FRAMES] = samples[i];
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        gAudio.capPos = at + count;
+        native_ioa2_on_input_dma(gAudio.capPos, now);
+        native_mic_capture[3] = native_mic_capture[3] + 1;
+        native_mic_capture[4] = (int32_t)a.data_bytes;
+        native_mic_capture[5] = fuxi_cap_peak_i16(samples, count);
+    }
+    askMic();
+}
 void ioa2Wake(void *, uint32_t, bool) {
     IOLockLock(gAudio.lock);
     __atomic_store_n(&gAudio.kick, 1u, __ATOMIC_RELEASE);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
     IOLockUnlock(gAudio.lock);
 }
+// The fixup that gives Core Audio this counter's rate (BootWatchdogPolicy.c): then iOS starts a sound on the right clock, and needs neither
+// the catch-up curve nor the longer delay that goes with it.
+bool coreAudioKnowsClock() {
+    static const char fixup[] = "dyld_shared_cache_arm64e.38,191c3d8,";
+    char arg[160] = {};
+    return PE_parse_boot_arg_str("text-fixup0", arg, sizeof arg) && !strncmp(arg, fixup, sizeof fixup - 1);
+}
 void publishIoa2() {
     NativeIOA2Config cfg;
     native_ioa2_config_init_defaults(&cfg);
     mach_timebase_info_data_t tb = {};
     clock_timebase_info(&tb);
-    if (tb.numer && 1000000000ull * tb.denom / tb.numer < 22000000ull) native_ioa2_config_set_slew_19_2mhz(&cfg);
+    const bool slow = tb.numer && 1000000000ull * tb.denom / tb.numer < 22000000ull, known = coreAudioKnowsClock();
+    if (slow && !known) native_ioa2_config_set_slew_19_2mhz(&cfg);
+    const uint32_t behind = cfg.enable_zts_slew ? cfg.zts_slew_cum_extra[2] : 0;     // iOS's clock behind real time, for good
+    if (!behind) kReadLag = 2880;
     PE_parse_boot_argn("sheng-audio-lag", &kReadLag, sizeof kReadLag);
-    if (kReadLag < 1440 || kReadLag > 2880) kReadLag = 2880;
+    if (kReadLag < 1440 || kReadLag > 4800) kReadLag = behind ? 4800 : 2880;
+    printf("[audio-ioa2] Core Audio clock: %s, reader %u frames behind\n", known ? "19.2 MHz" : "24 MHz, catching up", kReadLag);
     cfg.out_safety_frames = 192;
-    cfg.out_latency_frames = kReadLag + kIoa2InFlight * kPeriodFrames;
+    cfg.out_latency_frames = (kReadLag > behind ? kReadLag - behind : 0) + kIoa2InFlight * kPeriodFrames;
+    cfg.in_latency_frames = FUXI_CAP_IN_LATENCY_FRAMES;
+    cfg.in_safety_frames = FUXI_CAP_IN_SAFETY_FRAMES;
     cfg.initial_route = NATIVE_IOA2_ROUTE_SPEAKER;
     cfg.endpoint_mask = NATIVE_IOA2_EP_ALL;
     PE_parse_boot_argn("sheng-audio-ep", &cfg.endpoint_mask, sizeof cfg.endpoint_mask);
     cfg.manufacturer = "Apple";
     cfg.service_counters = native_audio_service;
     cfg.on_endpoint_active = ioa2Wake;
+    gIoa2.mic = 1;
+    PE_parse_boot_argn("sheng-audio-mic", &gIoa2.mic, sizeof gIoa2.mic);
     gIoa2.cap = 2;
     PE_parse_boot_argn("sheng-audio-cap", &gIoa2.cap, sizeof gIoa2.cap);
     if (gIoa2.cap > 8) gIoa2.cap = 8;
@@ -999,6 +1114,9 @@ void serveIoa2() {
     else if (gAudio.running && !gAudio.stopAsked) {gAudio.stopAsked = nowMs(); pumpIoa2();}
     else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
     else pumpIoa2();
+    const bool record = gIoa2.mic == 1 && __atomic_load_n(&gIoa2.st->mic_running, __ATOMIC_ACQUIRE);
+    if (record && !gAudio.capturing) startMic();
+    else if (!record) {stopMic(); gAudio.micTries = 0;}
     native_ioa2_audio_tick();
 }
 
@@ -1022,7 +1140,7 @@ void handle(const ArAnswer &a) {
         }
         if (gAudio.running && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {readAmpStatus(); gAudio.statusRead = true;}
     } else if (a.opcode == AR_OP_READ_DONE) {
-        captured(a);
+        if (gIoa2.st) micPeriod(a); else captured(a);
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
         native_audio_stats[1] = (int32_t)a.status;
     }
@@ -1118,7 +1236,7 @@ void micStage(int s) {native_mic_stats[0] = s;}
 void micFail(int s) {native_mic_stats[0] = -s;}
 
 // The codec's 1.8 V rail (vreg_l15b_1p8) through active TCS 2 of the apps RSC (0: the WiFi bring-up, 1: the DSP's proxy votes).
-bool micRail() {
+bool micRail(bool forMic = false) {
     // A copy of the command database, held only while the rail is voted (a static copy would sit in the kernel's __DATA).
     constexpr size_t kDbSize = 0x20000;
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}} copy;
@@ -1145,6 +1263,10 @@ bool micRail() {
     send(res.address, 1800);
     send(res.address + 4, 1);
     native_mic_stats[2] = 3;
+    // The microphone bias regulators run from BOB1 (kalama-audio-overlay.dtsi, cdc-vdd-mic-bias-supply, 3296 mV). Only its enable vote is
+    // sent: the voltage and mode stay the firmware's, because other rails take their headroom from it.
+    QcomRpmhResource bob;
+    if (forMic && !qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {send(bob.address + 4, 1); native_mic_stats[2] = 7;}
     return true;
 }
 
@@ -1199,11 +1321,11 @@ bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
     return false;
 }
 
-// The capture stream of one microphone (the board's "Mic1" route: AMIC3 on micbias 3 into ADC2, slave data port 1 channel 2, master
-// port 2, TX decimator 0 from SWR_MIC1, codec DMA TX3) for sheng-audio bit 2, run for about two seconds: [0] stage (positive progress,
-// negative the failing step), [1] last DSP status, [2] periods asked, [3] periods returned, [4] bytes, [5] peak, [6] mean absolute value,
-// [7] non-zero samples
-extern "C" {volatile int32_t native_mic_capture[8];}
+// The main microphone. OnePlus's overlay (salami-22811-audio-kalama-overlay.dtsi, project 22861 included) routes AMIC1 with MIC BIAS1, and
+// this phone's SteamOS records from ADC1 on SWR_MIC0 (the bottom microphone); AMIC3 and ADC2 were the reference board's. The codec, port and
+// decimator values for that route are UniXNU-fuxi's (AudioProbe.cpp, the same WCD9385): slave data port 1 channel 1, master port 2, TX
+// decimator 0 from SWR_MIC0, codec DMA TX3. native_mic_capture: [0] stage (positive progress, negative the failing step), [1] last DSP status,
+// [2] recordings started, [3] periods returned, [4] bytes of the last one, [5] its peak, [6] answers refused, [7] resyncs.
 bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t value) {
     uint8_t v = 0;
     if (!swrRead(dev, reg, &v)) return false;
@@ -1228,34 +1350,34 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     ok = ok && swrUpdate(dev, 0x308f, 0x01, 0);
     if (!ok) {capStage(-1); return false;}
     capStage(2);
-    // Micbias 3 at 2.75 V, then on; ADC2 from INP3 (AMIC3); the ADC clocks; ADC2 request in normal mode; ADC2 gain 18 (of 20; recordings
-    // at 10 were quiet, i533).
-    ok = swrUpdate(dev, 0x3025, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
-         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3025, 0xc0, 0x40) && swrUpdate(dev, 0x3127, 0x80, 0x80) &&
-         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x20, 0x20) &&
-         swrUpdate(dev, 0x3410, 0xf0, 0x30) && swrUpdate(dev, 0x3409, 0x20, 0x20) && swrUpdate(dev, 0x300f, 0x20, 0) &&
-         swrUpdate(dev, 0x300f, 0x1f, 18);
+    // Micbias 1 at 1.8 V (OnePlus's qcom,cdc-micbias1-mv; the field is (mV - 1000) / 50), then on; ADC1; the ADC clocks; ADC1 request in normal
+    // mode; ADC1 gain 16 of 20.
+    ok = swrUpdate(dev, 0x3022, 0x3f, (1800 - 1000) / 50) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
+         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3022, 0xc0, 0x40) && swrUpdate(dev, 0x345a, 0x01, 0x01) &&
+         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x40, 0x40) &&
+         swrUpdate(dev, 0x3410, 0x0f, 0x03) && swrUpdate(dev, 0x3409, 0x10, 0x10) && swrUpdate(dev, 0x300f, 0x40, 0) &&
+         swrUpdate(dev, 0x300e, 0x1f, 16);
     if (!ok) {capStage(-2); return false;}
     capStage(3);
-    // Slave data port 1 (ADC1/ADC2), channel 2, both banks: isochronous normal mode, 1 bit per sample, sample interval 2, offsets 0,
+    // Slave data port 1 (ADC1/ADC2), channel 1, both banks: isochronous normal mode, 1 bit per sample, sample interval 2, offsets 0,
     // horizontal start and stop 15, lane 2; then prepare and enable the channel.
     for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10)
         ok = swrWrite(dev, (uint16_t)(0x122 + bank), 1) && swrWrite(dev, (uint16_t)(0x123 + bank), 0) && swrWrite(dev, (uint16_t)(0x124 + bank), 0) &&
              swrWrite(dev, (uint16_t)(0x125 + bank), 0) && swrWrite(dev, (uint16_t)(0x126 + bank), 0xff) && swrWrite(dev, (uint16_t)(0x128 + bank), 2);
-    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x02);
-    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x02);
+    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x01);
+    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x01);
     if (!ok) {capStage(-3); return false;}
     // Master data port 2 in both banks: sample interval 1 (the device tree's value), offsets 0, lane 2, horizontal 0 to 15, word length 1,
-    // channel 2 enabled.
+    // channel 1 enabled.
     for (uint32_t bank = 0; bank < 2; ++bank) {
-        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x02u << 24);
+        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x01u << 24);
         wr32(m, 0x1228 + 0x40 * bank, 0x02);
         wr32(m, 0x1234 + 0x40 * bank, 0xf0);
     }
     wr32(m, 0x122c, 0);
     capStage(4);
-    // TX macro decimator 0: SWR_MIC1 through SWR_MIC, 48 kHz, 150 Hz high-pass, clock on, muted until the analog path settles.
-    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 2);
+    // TX macro decimator 0: SWR_MIC0 through SWR_MIC, 48 kHz, 150 Hz high-pass, clock on, muted until the analog path settles.
+    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 1);
     wr32(tx, 0x104, (rd32(tx, 0x104) & ~3u) | 1);
     wr32(tx, 0x404, (rd32(tx, 0x404) & ~(3u << 5 | 3u << 1)) | 2u << 5);
     wr32(tx, 0x400, (rd32(tx, 0x400) & ~0x3fu) | 4 | 0x10);
@@ -1268,56 +1390,17 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     if (!command(ar_config_mic_device(b, sizeof b, kPort, ++gAudio.token, &f, 1), b, AR_OP_SET_CFG)) {capStage(-7); return false;}
     if (!command(ar_open_capture_stream(b, sizeof b, kPort, ++gAudio.token), b, AR_OP_GRAPH_OPEN)) {capStage(-8); return false;}
     if (!command(ar_config_capture_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, AR_OP_SET_CFG)) {capStage(-9); return false;}
-    for (uint32_t sg : kMicUp)
-        if (!command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE)) {capStage(-10); return false;}
-    for (uint32_t sg : kMicUp)
-        if (!command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) {capStage(-11); return false;}
     capStage(6);
-    IOSleep(300);
-    wr32(tx, 0x400, rd32(tx, 0x400) & ~0x10u);   // unmute after the analog path's settling time
-    // Read 200 periods (2 s) through four buffers in the second half of the DSP buffer.
-    uint64_t sum = 0, samples = 0;
-    int32_t peak = 0, nonzero = 0;
-    uint32_t asked = 0, back = 0;
-    auto ask = [&](uint32_t n) {
-        const uint32_t slot = n % kCapSlots;
-        if (send(b, ar_read(b, sizeof b, kPort, n, gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes))) {++asked; native_mic_capture[2] = (int32_t)asked;}
-    };
-    for (uint32_t n = 0; n < 4; ++n) ask(n);
-    while (back < 200) {
-        ArAnswer a;
-        if (!nextAnswer(a, 1000)) {capStage(-12); break;}
-        if (a.opcode == AR_OP_READ_DONE) {
-            native_mic_capture[1] = (int32_t)a.status;
-            const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
-            const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
-            const uint32_t count = (a.data_bytes ? a.data_bytes : kCapBytes) / 2;
-            for (uint32_t i = 0; i < count && i < kPeriodFrames; ++i) {
-                const int32_t v = p[i] < 0 ? -p[i] : p[i];
-                sum += (uint32_t)v; ++samples;
-                if (v > peak) peak = v;
-                if (v) ++nonzero;
-            }
-            native_mic_capture[3] = (int32_t)++back;
-            native_mic_capture[4] = native_mic_capture[4] + (int32_t)a.data_bytes;
-            native_mic_capture[5] = peak;
-            native_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
-            native_mic_capture[7] = nonzero;
-            if (asked < 200) ask(asked);
-        } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
-            native_mic_capture[1] = (int32_t)a.status;
-        }
-    }
-    for (uint32_t sg : kMicDown) command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP);
-    if (native_mic_capture[0] > 0) capStage(7);
-    gAudio.micReady = native_mic_capture[0] == 7;
-    return gAudio.micReady;
+    IOSleep(300);   // the analog path's settling time; startMic unmutes
+    capStage(7);
+    gAudio.micReady = true;
+    return true;
 }
 
 bool micBringUp() {
     const uint64_t t0 = nowMs();
     micStage(1);
-    if (!micRail()) {micFail(1); return false;}
+    if (!micRail(true)) {micFail(1); return false;}
     // The codec out of reset (active low).
     Region reset;
     if (!mapRegion(kTlmm + tb_tlmm_ctl(kWcdResetPin), 0x1000, reset)) {micFail(2); return false;}
@@ -1341,8 +1424,9 @@ bool micBringUp() {
     wr32(slew.va, (uint32_t)(kLpassSlew & 0xfff), sv);
     micStage(5);
     // VA macro frame sync generator (the TX macro's fsgen), then the TX macro MCLK and its SoundWire clock with a reset pulse.
-    Region va, tx;
-    if (!mapRegion(kVaMacro, 0x1000, va) || !mapRegion(kTxMacro, 0x1000, tx)) {micFail(5); return false;}
+    Region va;
+    Region &tx = gAudio.txMacro;
+    if (!mapRegion(kVaMacro, 0x1000, va) || (!tx.va && !mapRegion(kTxMacro, 0x1000, tx))) {micFail(5); return false;}
     wr32(va.va, 0x0, rd32(va.va, 0x0) | 1);
     wr32(va.va, 0x4, rd32(va.va, 0x4) | 3);
     wr32(va.va, 0x4, (rd32(va.va, 0x4) & ~2u) | 1);
@@ -1410,8 +1494,7 @@ bool micBringUp() {
     if (swrRead((uint8_t)dev, 0x50, &id0) && swrRead((uint8_t)dev, 0x51, &id1)) native_mic_stats[9] = id0 | id1 << 8;   // SCP_DevId_0/1
     native_mic_stats[15] = (int32_t)(nowMs() - t0);
     micStage(9);
-    micStream((uint8_t)dev, tx.va, m);
-    return true;
+    return micStream((uint8_t)dev, tx.va, m);
 }
 
 bool publishService() {

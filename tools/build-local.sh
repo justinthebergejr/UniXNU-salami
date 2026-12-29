@@ -3,6 +3,7 @@
 #
 #   tools/build-local.sh            build kernel + payload (reuses the saved installation seed)
 #   tools/build-local.sh --setup    only prepare the UniXNU-ci worktree, drivers and patches, then stop
+#   tools/build-local.sh --verify-patches  only check that the worktree holds every patch of unixnu-patches/
 #
 # Layout (siblings of this repository):
 #   ../UniXNU        your UniXNU checkout (main; used for the firmware). Its git objects back the worktree below.
@@ -88,6 +89,13 @@ if [ ! -f "$CI/.salami-prepared" ]; then
   [ -e "$CI/out/ipsw" ] || ln -s "$UX/out/ipsw" "$CI/out/ipsw"
   touch "$CI/.salami-prepared"
 fi
+# A tree prepared earlier does not get patches added since, so compare it with unixnu-patches/ before every build. SALAMI_PATCH_CHECK=0
+# builds anyway (while editing the tree, before the patch is written).
+say "patches"
+if ! python3 "$DEV/tools/verify-patches.py" "$CI"; then
+  [ "${SALAMI_PATCH_CHECK:-1}" = 0 ] || die "$CI does not match unixnu-patches/. Apply the missing patch there with git apply, or save your edit as a patch"
+fi
+[ "${1:-}" = "--verify-patches" ] && exit 0
 [ "${1:-}" = "--setup" ] && { say "setup done: $CI"; exit 0; }
 
 # Local macOS only: files under ~/Documents carry extended attributes that codesign refuses ("resource fork, Finder information, or

@@ -1,0 +1,18 @@
+salami: the mount list (getfsstat64) gives the SystemOS union its own volume number, the one getattrlist reports for its files. statfs
+keeps the root volume's (native-union-statfs-fsid.patch). Phone log 2026-12-28 23:14: "Failed to get root URL", then DocumentManager.Service
+crashed in TNode::GetNodeFromPath.
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4183,6 +4183,12 @@
+ 		}
+ 
+ 		vfs_get_statfs64(mp, &sfs);
++		/*
++		 * The list carries each mount's own number. CoreServicesInternal (MountInfoPrepare) looks up the number that
++		 * getattrlist gives for a file in this list; with the union's number replaced, as statfs does for BaseBoard, every
++		 * file on SystemOS, "/" included, had no volume (ENOENT) and the file browser crashed without its start folder.
++		 */
++		sfs.f_fsid = mp->mnt_vfsstat.f_fsid;
+ 		error = copyout(&sfs, fstp->sfsp, sizeof(sfs));
+ 		if (error) {
+ 			fstp->error = error;

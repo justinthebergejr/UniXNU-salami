@@ -1,0 +1,122 @@
+salami: landscape updates of the upright screen (full screen video), and the memory in use beside a refused surface in the iOS log.
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -632,6 +632,15 @@
+    (unsigned long long)n,r.step,r.format,r.plane,r.planes,r.pixelFormat,d?(unsigned long)d.usage:0ul,(unsigned long long)r.width,
+    (unsigned long long)r.height,(unsigned long long)r.surfaceWidth,(unsigned long long)r.surfaceHeight,(unsigned long long)r.offset,
+    (unsigned long long)r.row,(unsigned long long)r.allocation,step==4 || step==5?(lastError().UTF8String?:"?"):"-");
++ if((n<=40 || !(n&255)) && (step==4 || step==5)) {
++  // What a failed memory map says too little about: the address space in use and its end, the footprint, and whether 64 MiB still fit.
++  task_vm_info_data_t vm={};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
++  const kern_return_t asked=task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&count);
++  void *probe=mmap(nullptr,(size_t)64<<20,PROT_NONE,MAP_ANON|MAP_PRIVATE,-1,0);const bool fits=probe!=MAP_FAILED;if(fits)munmap(probe,(size_t)64<<20);
++  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal surface refused %llu: rotation %llu, task_info %d, virtual %llu MiB of %llu, %d regions, footprint %llu MiB, room for 64 MiB more: %d",
++   (unsigned long long)n,(unsigned long long)r.rotation,asked,(unsigned long long)vm.virtual_size>>20,(unsigned long long)vm.max_address>>20,
++   vm.region_count,(unsigned long long)vm.phys_footprint>>20,fits);
++ }
+ }
+ static void noteFormat(uint32_t format,bool made) {
+  std::lock_guard<std::mutex> lock(gProblemLock);
+diff --git a/bridge/patches/0031-quarter-turned-planes-at-their-stored-row.patch b/bridge/patches/0031-quarter-turned-planes-at-their-stored-row.patch
+new file mode 100644
+--- /dev/null
++++ b/bridge/patches/0031-quarter-turned-planes-at-their-stored-row.patch
+@@ -0,0 +1,97 @@
++diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
++--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
+++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
++@@ -840,7 +840,12 @@
++     if !measured {
++         return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
++     }
++-    covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
+++    // A quarter turn's plane is held to the row it stores alone, by the plan below: iOS's Core
+++    // Animation renders a landscape update (2946x1320) into its upright screen (1320x2946, 5376
+++    // bytes a row), which macOS's Metal asserts on and iOS's takes.
+++    if !rotated::quarter(rotation) {
+++        covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
+++    }
++     let [width, height, depth] = texture.layout.extent;
++     let [width, height] = rotated::stored_extent(rotation, [width, height]);
++     let stored = BufferTexture {
++@@ -1267,7 +1272,9 @@
++     /// Whether the texels lie in the buffer: every texture's but a rotated one's whose rows run
++     /// past it (`rotated_rows`).
++     pub(super) fn reached(&self) -> bool {
++-        self.span().end <= self.buffer.length()
+++        // A quarter turned plane whose pitch is below the texture's own row has rows, addressed as
+++        // that extent, that share bytes: no CPU access or blit reaches them (`turned_plane`).
+++        self.span().end <= self.buffer.length() && self.cpu.shared_bytes() == 0
++     }
++ 
++     /// Whether Metal's GPU reads and writes two of the texels' rows over bytes they share: an
++diff --git a/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs b/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
++--- a/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
+++++ b/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
++@@ -208,10 +208,16 @@
++                             turned_ok += 1;
++                             let rows = rotated_rows(&texture);
++                             assert_eq!(
++-                                (rows.shared_bytes(), placed.gpu.shared_bytes()),
++-                                (0, 0),
+++                                placed.gpu.shared_bytes(),
+++                                0,
++                                 "rotation {rotation}, {width}x{height} at {bytes_per_row}"
++                             );
+++                            // Below the texture's own row its CPU rows share bytes, and
+++                            // `Texels::reached` refuses every use of them.
+++                            if rows.shared_bytes() != 0 {
+++                                assert!(rotation != 2 && bytes_per_row < u64::from(width) * 4);
+++                                continue;
+++                            }
++                             assert!(
++                                 !plane_rows_share_bytes(&rows, &rows),
++                                 "rotation {rotation}, {width}x{height} at {bytes_per_row}"
++@@ -276,13 +282,12 @@
++ /// process, `_mtlValidateStrideTextureParameters:1938: failed assertion 'Texture Descriptor
++ /// Validation IOSurface texture: bytesPerRow (16) must be greater or equal to (32) bytes'`.
++ ///
++-/// A quarter turn (1, 3 and 4) stores the frame turned, so its plane's own tight row is the
++-/// shorter of the two and the stored extent's plan takes a pitch Metal asserts on; a half turn
++-/// (2) and no turn store it as it is, and were always held to the texture's row. The refusal is
++-/// reached through the plan from the input's own shape with no device, because the texture it
++-/// stands for ends Metal's process and no test may build it.
+++/// That is macOS's Metal. iOS's takes a quarter turn's (1, 3 and 4) plane at the row it stores:
+++/// Core Animation renders a landscape update of 2946x1320 into its upright 1320x2946 screen at
+++/// 5376 bytes a row, so the runtime holds a quarter turn to the stored row alone. A half turn (2)
+++/// stores the frame as it is and is held to the texture's row.
++ #[test]
++-fn an_iosurface_pitch_below_the_textures_own_row_is_refused_at_every_rotation() {
+++fn a_quarter_turn_is_held_to_its_stored_row_and_a_half_turn_to_the_textures() {
++     let below = |bytes_per_row, row_bytes| {
++         Err(BufferTextureProblem::RowPitch {
++             bytes_per_row,
++@@ -291,9 +296,12 @@
++     };
++     for rotation in 1..=4u8 {
++         // The measured shape: an 8x4 texture whose plane is 4x8 at the plane's tight 16.
+++        let short = |bytes, row| if rotation == 2 { below(bytes, row) } else { Ok(()) };
+++        assert_eq!(turned(rotation, 8, 4, 16), short(16, 32), "rotation {rotation}");
+++        // iOS's landscape update of the upright screen.
++         assert_eq!(
++-            turned(rotation, 8, 4, 16),
++-            below(16, 32),
+++            turned(rotation, 2946, 1320, 5376),
+++            short(5376, 11784),
++             "rotation {rotation}"
++         );
++         // The texture's own row, and a padded one, are taken.
++@@ -301,11 +309,7 @@
++         assert_eq!(turned(rotation, 8, 4, 48), Ok(()), "rotation {rotation}");
++         // The rotated lane's own shape: a 64x16 texture whose quarter-turned plane is 16 blocks
++         // wide, so the plane's tight row is 64 while the texture's own is 256.
++-        assert_eq!(
++-            turned(rotation, 64, 16, 64),
++-            below(64, 256),
++-            "rotation {rotation}"
++-        );
+++        assert_eq!(turned(rotation, 64, 16, 64), short(64, 256), "rotation {rotation}");
++         assert_eq!(turned(rotation, 64, 16, 256), Ok(()), "rotation {rotation}");
++         // A texture taller than wide, at a pitch covering both rows.
++         assert_eq!(turned(rotation, 16, 64, 256), Ok(()), "rotation {rotation}");

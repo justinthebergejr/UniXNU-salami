@@ -32,6 +32,9 @@ static const char lite_jobs[]=
  // (the kernel's "burning CPU" report in i480 to i556), holding a big core and the P domain at its top clock.
  // iPhone17,2 runs the same daemon as fairplayd.H2 (aston iOS boot 7: relaunched every 10 s, the launchd throttle, and Freeform's main
  // thread blocked on its com.apple.fairplayd.versioned service "throttled by launchd" until the app watchdog killed it).
+ // lskdd needs Apple's security processor: it exits with 92 every 1.1 s, and mediaplaybackd waits on it until its 10 s watchdog ends every
+ // video (phone log 2026-12-28 23:12; UniXNU-fuxi found the same). Off, the lookup fails at once. sheng-lskdd=1 leaves it on.
+ "com.apple.lskdd,"
  "com.apple.fairplayd.A2,com.apple.fairplayd.H2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
@@ -56,14 +59,21 @@ static const char lite_jobs[]=
 // sheng-wifi-join=1: the signal values and requests wifid's auto-join needs (WifiSignal.h).
 // sheng-audio-hal=3: iOS's own sound through kernel IOAudio2Devices (NativeIOA2Audio, AudioProbe.cpp), 12 dB down; 0 = off.
 // On by default in their drivers: sheng-slider, sheng-haptics, sheng-flash, sheng-keep-os, sheng-icons=3 (0, or 1 for the icons = off).
-// sheng-ui-haptics (default 1): SpringBoard's own taps. sheng-arm64-apps (default 1): normal arm64 apps (salami-arm64-apps.patch).
+// sheng-ios-haptics (default 1): the motor declared to iOS, for apps and ringtones. sheng-ui-haptics (default 1): SpringBoard's own taps. sheng-arm64-apps (default 1): normal arm64 apps (salami-arm64-apps.patch).
+// sheng-render-va (default 1): backboardd gets the extended address space (salami-render-server-va.patch).
+// text-fixup0: Core Audio's 24 MHz tick rate (the double 24000000.0, all its tick arithmetic) becomes this phone's 19.2 MHz. With 24 MHz every
+// sound began 20% off and Core Audio dropped buffers for two seconds while its clock filter came round (phone log 2026-12-29).
+// AudioProbe.cpp reads the same argument and then reports real time; text-fixup0=off is the old clock with the old catch-up curve.
+// sheng-product-id (default 1): /product product-id (board.toml), which VirtualAudio needs for the haptics device; 0 removes it.
+// sheng-ios-taps (default 1): iOS's short pulses are the motor's own taps (QcomPmicHapticsActuator.h); 0 streams them, and SpringBoard's come from AppSync.
 // sheng-cpufreq-pfloor-pct=50, -hispeed-pct=100: the reference board's governor (CpuFreqProbe.cpp), with its default 1 s touch boost
 // and frame floor since board.toml no longer shortens them: SpringBoard stalled 0.2 to 0.5 s at a time (phone log 2026-12-28).
 // sheng-rtc=1: the wall time at boot from the PMK8550 counter and the offset saved on Data (SalamiClock.c).
+// sheng-bt-audio=1: the stock Bluetooth audio plug-in (salami-speed-and-bt-audio.patch); without it AirPods pair but stay silent.
 // appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
-char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-wifi-join=1 sheng-audio=17 sheng-audio-tfa=1 sheng-audio-hal=3 sheng-rtc=1 sheng-cpufreq-pfloor-pct=50 sheng-cpufreq-hispeed-pct=100 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-wifi-join=1 sheng-audio=17 sheng-audio-tfa=1 sheng-audio-hal=3 sheng-bt-audio=1 sheng-rtc=1 text-fixup0=dyld_shared_cache_arm64e.38,191c3d8,0000000060e37641,00000000804f7241 sheng-cpufreq-pfloor-pct=50 sheng-cpufreq-hispeed-pct=100 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
 // salami-safe=1 (boot menu "without the new features"): these come before the line above (salami-safe-args.patch).
-char PE_safe_boot_args[]="sheng-audio-hal=0 sheng-audio-lag=1440 sheng-haptics=0 sheng-slider=0 sheng-flash=0 sheng-keep-os=0 sheng-icons=1 sheng-shortcuts=0 sheng-ui-haptics=0 sheng-arm64-apps=0 sheng-gallery=0 sheng-cpufreq-boost-ms=300 sheng-cpufreq-frame-ms=0 sheng-cpufreq-pfloor-pct=0 sheng-cpufreq-hispeed-pct=60";
+char PE_safe_boot_args[]="sheng-audio-hal=0 sheng-bt-audio=0 sheng-audio-lag=1440 sheng-haptics=0 sheng-slider=0 sheng-flash=0 sheng-keep-os=0 sheng-icons=1 sheng-shortcuts=0 sheng-ui-haptics=0 sheng-ios-haptics=0 sheng-product-id=0 text-fixup0=off sheng-lskdd=1 sheng-arm64-apps=0 sheng-gallery=0 sheng-render-va=0 sheng-cpufreq-boost-ms=300 sheng-cpufreq-frame-ms=0 sheng-cpufreq-pfloor-pct=0 sheng-cpufreq-hispeed-pct=60";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
@@ -91,6 +101,7 @@ static int shortcuts_on;
 // sheng-gallery (default 1; 0 = off as before): keep duetexpertd ("Proactive"), which gives PosterBoard the gallery of the lock screen's
 // add button. Without it the gallery configuration is nil and the page loads forever (phone log 2026-12-28).
 static int gallery_on;
+static int lskdd_on;
 
 // One comma-separated label at *c into the policy as a disabled key; advances *c past it.
 static int append_job(const char **cursor,int store_test) {
@@ -109,6 +120,10 @@ static int append_job(const char **cursor,int store_test) {
  if(gallery_on) {
   static const char gallery_job[]="com.apple.duetexpertd";
   if(length==sizeof(gallery_job)-1&&!memcmp(c,gallery_job,length))return 0;
+ }
+ if(lskdd_on) {
+  static const char lskdd_job[]="com.apple.lskdd";
+  if(length==sizeof(lskdd_job)-1&&!memcmp(c,lskdd_job,length))return 0;
  }
  if(e>c) {
   if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
@@ -151,8 +166,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  shortcuts_on=shortcuts!=0;
  int gallery=1;PE_parse_boot_argn("sheng-gallery",&gallery,sizeof(gallery));
  gallery_on=gallery!=0;
+ int lskdd=0;PE_parse_boot_argn("sheng-lskdd",&lskdd,sizeof(lskdd));
+ lskdd_on=lskdd!=0;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c,store==1)))return error;}
- shortcuts_on=gallery_on=0;
+ shortcuts_on=gallery_on=lskdd_on=0;
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent,0)))return error;

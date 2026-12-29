@@ -5,17 +5,17 @@
 #   tools/deploy.sh            full cycle (the phone must be in recovery with ADB on before the write step; the script waits)
 #   tools/deploy.sh --no-build pack and write the current payload again
 #   tools/deploy.sh --full     also write the OS and SystemOS windows (first install, or after the IPSW or the windows change)
-#   tools/deploy.sh --mem 8    give iOS 8 GiB instead of 12 (6 to 12; for this payload, no rebuild). More than 8 needs SALAMI_BOOT_IMG with the
+#   tools/deploy.sh --mem 8    give iOS 8 GiB instead of 14 (6 to 14; for this payload, no rebuild). More than 8 needs SALAMI_BOOT_IMG with the
 #                              tools/loader changes (default ../ios-12g.img), which take less when there is no such block
 # Options combine. Normally only the manifest and everything from the first data object on are written (tools/root-tail.py makes just
 # those, without the OS images); the windows are the ones of the last full write. --full builds and writes the whole root image.
 set -euo pipefail
-BUILD=1 FULL=0 MEM=12
+BUILD=1 FULL=0 MEM=14
 while [ $# -gt 0 ]; do
   case $1 in --no-build) BUILD=0 ;; --full) FULL=1 ;; --mem) MEM=${2:-}; shift ;; *) echo "unknown option $1"; exit 1 ;; esac
   shift
 done
-case $MEM in 6|7|8|9|10|11|12) ;; *) echo "--mem takes 6 to 12"; exit 1 ;; esac
+case $MEM in 6|7|8|9|10|11|12|13|14) ;; *) echo "--mem takes 6 to 14"; exit 1 ;; esac
 DEV=$(cd "$(dirname "$0")/.." && pwd)
 TOP=$(dirname "$DEV")
 BOOT=${SALAMI_BOOT_IMG:-$TOP/ios-12g.img}
@@ -47,13 +47,15 @@ say "boot menu switches"
 # The phone's screen shows about five entries after iOS: keep the list that short (switches without an entry still work on the line).
 python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 --default "${SALAMI_DEFAULT:-xnu}" \
   --variant 'v-8g|iOS (8GB)|darwinboot-mem=8' \
-  --variant 'v-bt|iOS + Bluetooth audio (test)|sheng-bt-audio=1' \
-  --variant 'v-redraw|iOS - redraw all icons|sheng-icon-reset=1 !log-wifi' \
-  --variant 'v-oldvideo|iOS - old video and sound path|surface-clean=0 protected-screen=0 sheng-audio-lag=1440 !log-wifi' \
-  --variant 'v-softicons|iOS - icons drawn in software|sheng-icons=2 !log-wifi' \
+  --variant 'v-12g|iOS (12GB)|darwinboot-mem=12' \
+  --variant 'v-tall|iOS - old screen size|fb-logical-h=2946' \
+  --variant 'v-nobt|iOS - no Bluetooth audio|sheng-bt-audio=0' \
+  --variant 'v-nohaptic|iOS - no app vibration|sheng-ios-haptics=0 sheng-product-id=0' \
+  --variant 'v-full|iOS + all Apple services (test)|!sheng-lite' \
+  --variant 'v-oldvideo|iOS - old video and sound path|surface-clean=0 surface-use-command=0 protected-screen=0 text-fixup0=off !log-wifi' \
   --variant 'v-nosound|iOS - no iPhone sound|sheng-audio-hal=0 !log-wifi' \
   --variant 'v-nonew|iOS - without the new features|darwinboot-mem=8 salami-safe=1 wallpaper-freeze=1 surface-clean=0 protected-screen=0 !log-wifi !log-audio' \
-  | tail -1
+  | tail -2
 
 say "memory"
 python3 "$DEV/tools/salami-mem.py" "$WORK/payload/payload.img" "$MEM"

@@ -1,0 +1,188 @@
+salami: video frames are let go (full screen and in-app video that ran the phone out of memory): the surface's use count ends with the command buffer,
+after AdrenoMetal 397283c07, and the import lookup has its own autorelease pool. Counters in the iOS log every ten seconds.
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -947,6 +947,13 @@
+ @end
+ // The render server counts the surfaces it textures in use while the textures live (countUse).
+ static const bool gCountsSurfaceUse=nativeIsRenderServer();
++// The count follows the command buffers that use a surface, not its textures (after AdrenoMetal 397283c07): Core Animation keeps a video
++// frame's textures until its surface is out of use, and a use that lasts as long as the texture never ends. The video's pool then found no
++// free frame and made a new one each time, until the phone was out of memory (salami log 2026-12-29: backboardd 9 GB, 7669 regions).
++// surface-use-command=0 on the boot line: the texture's lifetime, as before.
++static bool bootSwitch(const char *name);
++static bool surfaceUseByCommand() {static const bool on=bootSwitch("surface-use-command");return on;}
++static std::atomic<int64_t> gSurfaceTexturesLive,gSurfaceUses;
+ // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
+ // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
+ // unmap or reuse pages the GPU still reads or writes.
+@@ -1014,6 +1021,19 @@
+  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone);}
+  gone.clear();   // the imports' last frontend references go here, outside the lock
+ }
++// In the unified log every ten seconds while the screen changes (render server): what a growing count of video frames looks like over USB.
++static void logSurfaceMemory() {
++ if(!gCountsSurfaceUse)return;
++ static std::atomic<time_t> next{0};
++ const time_t now=time(nullptr);time_t due=next.load();
++ if(now<due || !next.compare_exchange_strong(due,now+10))return;
++ size_t held;{std::lock_guard<std::mutex> lock(gSurfaceImportLock);held=gHeldImports.size();}
++ task_vm_info_data_t vm={};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
++ (void)task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&count);
++ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal surfaces: imports %llu made %llu released %zu held, textures %lld, in use by commands %lld (by command %d), footprint %llu MiB, regions %d",
++  (unsigned long long)gSurfaceImportsMade.load(),(unsigned long long)gSurfaceImportsReleased.load(),held,(long long)gSurfaceTexturesLive.load(),
++  (long long)gSurfaceUses.load(),surfaceUseByCommand(),(unsigned long long)vm.phys_footprint>>20,vm.region_count);
++}
+ extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
+ static void watchImportPressure() {
+  static dispatch_once_t once;
+@@ -1033,7 +1053,8 @@
+  pruneHeldImports(false,gone);
+  gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
+ }
+-static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
++static NBBuffer *lookUpSurfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) NS_RETURNS_RETAINED;
++static NBBuffer *lookUpSurfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  struct Key {uint64_t identity,address,bytes;};
+  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
+  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
+@@ -1059,6 +1080,12 @@
+  }
+  return buffer;
+ }
++// A weak table hands out an autoreleased object. On a thread without a pool that kept the import, and with it the frame's memory, for good:
++// a video frame's second plane finds the first one's import here, every frame (package/tests/surface_pool_host.mm). So the lookup has its own pool.
++static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) NS_RETURNS_RETAINED;
++static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
++ @autoreleasepool {return lookUpSurfaceBuffer(surface,base,bytes);}
++}
+ // PVRTC (PowerVR's compressed formats, MTLPixelFormatPVRTC_* 160-167) has no Vulkan format on Adreno, and metal2vulkan keeps such a
+ // texture's blocks for copies only: every command that samples it is refused (GFXBench's T-Rex drew nothing, half its command
+ // buffers refused). So a PVRTC texture is made RGBA8 (sRGB for the sRGB formats), still answers its own pixelFormat, and its blocks
+@@ -1207,8 +1234,15 @@
+  const uint64_t s=_descriptor.swizzle;
+  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
+ }
+-- (void)dealloc {DetailSpan timing(5,(uintptr_t)_handle);nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
+-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
++- (void)dealloc {
++ DetailSpan timing(5,(uintptr_t)_handle);nmb_texture_release(_handle);
++ if(_surface){gSurfaceTexturesLive--;if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
++}
++- (void)countUse {
++ if(!_surface)return;
++ gSurfaceTexturesLive++;
++ if(!_counted && gCountsSurfaceUse && !surfaceUseByCommand()){IOSurfaceIncrementUseCount(_surface);_counted=YES;}
++}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+ - (NSUInteger)width {return _descriptor.width;}
+@@ -1367,6 +1401,7 @@
+  for(const Changed &c:changed)c.texture.cleanedSeed=c.seed;
+  gCleanBytes+=cleaned;gCleanUs+=nowUs()-began;return cleaned;
+ }
++static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) NS_RETURNS_RETAINED;
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
+@@ -1392,6 +1427,7 @@
+  return true;
+ }
+ // A texture over a two-plane surface: the runtime reads plane 1 from the surface's own layout (two-plane RGB and YCbCr formats).
++static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) NS_RETURNS_RETAINED;
+ static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
+@@ -1925,6 +1961,7 @@
+ // The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.
+ @property(nonatomic,strong) NSMutableSet *sampled;
+ - (void)watchTexture:(NBTexture *)texture;
++- (void)useSurfaceOf:(NBTexture *)texture;   // the texture kept until completion, its surface counted in use as long
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(nonatomic) BOOL schedulingDelivered;
+@@ -2390,7 +2427,7 @@
+  }
+  if(texture){[_commandBuffer.resourceOwners addObject:texture];}
+  [self dumpBind:texture index:index stage:stage+4];
+- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++ if(texture && [(NBTexture *)texture surface])[_commandBuffer useSurfaceOf:(NBTexture *)texture];
+  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ }
+@@ -2707,7 +2744,7 @@
+   id o=objects[i];
+   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
+   [self.commandBuffer.resourceOwners addObject:o];
+-  if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
++  if([(NBTexture *)o surface])[self.commandBuffer useSurfaceOf:(NBTexture *)o];
+  }
+  return true;
+ }
+@@ -2954,7 +2991,9 @@
+ }
+ 
+ // Retain the surface's colour-space description and serialized-property hash with each sample.
+-@implementation NBCommandBuffer
++@implementation NBCommandBuffer {
++ std::vector<IOSurfaceRef> _usedSurfaces;   // retained and counted in use until completion (useSurfaceOf:), under _surfaces
++}
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+ - (id)userDictionary {
+@@ -2971,7 +3010,22 @@
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  return self;
+ }
+-- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);nmb_command_buffer_release(_handle);}
++- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self endSurfaceUses];nmb_command_buffer_release(_handle);}
++- (void)useSurfaceOf:(NBTexture *)texture {
++ IOSurfaceRef surface=texture.surface;
++ @synchronized(_surfaces) {
++  if([_surfaces containsObject:texture])return;
++  [_surfaces addObject:texture];
++  if(!gCountsSurfaceUse || !surfaceUseByCommand())return;
++  IOSurfaceIncrementUseCount(surface);CFRetain(surface);_usedSurfaces.push_back(surface);gSurfaceUses++;
++ }
++}
++// At the GPU's completion, a local refusal, or the end of a command buffer that was never committed.
++- (void)endSurfaceUses {
++ std::vector<IOSurfaceRef> used;
++ @synchronized(_surfaces){used.swap(_usedSurfaces);[_surfaces removeAllObjects];}
++ for(IOSurfaceRef surface:used){IOSurfaceDecrementUseCount(surface);CFRelease(surface);gSurfaceUses--;}
++}
+ - (void)watchTexture:(NBTexture *)texture {
+  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
+  const size_t length=(size_t)texture.rowBytes*(size_t)texture.descriptor.height;
+@@ -3104,14 +3158,14 @@
+   const unsigned attachmentIndex=traceAttachment++;
+   if(!a.texture)return true;
+   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
+-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
++  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[self useSurfaceOf:texture];
+   [_resourceOwners addObject:texture];
+   const size_t copiesBefore=resolveCopies.size();
+   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+   if(a.resolveTexture) {
+    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+    NBTexture *resolve=(NBTexture *)a.resolveTexture;
+-   [_resourceOwners addObject:resolve];if(resolve.surface)[_surfaces addObject:resolve];
++   [_resourceOwners addObject:resolve];if(resolve.surface)[self useSurfaceOf:resolve];
+    const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
+    if(singleSample()) {
+     if(resolves) {
+@@ -3230,11 +3284,12 @@
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  frontStage(traceNumber,self.commitIndex,10);
+- [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
++ [self endSurfaceUses];[_resourceOwners removeAllObjects];
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+  trimHeldImports(false);
++ logSurfaceMemory();
+  frontStage(traceNumber,self.commitIndex,11);
+  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
+  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the

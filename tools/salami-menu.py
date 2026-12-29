@@ -108,6 +108,7 @@ def main():
               'default': args.default, 'timeout': args.timeout, 'generated_entries': [e.get('id') for e in generated.get('entry', [])]}
     Path(str(args.image) + '.menu.json').write_text(json.dumps(report, indent=2) + '\n')
     print(out)
+    print('boot line bytes (at most 1000): ' + ', '.join(f"{e['id']} {len(e['args'])}" for e in check['entry'] if e.get('args')))
     print(f'menu rewritten: {ids}, default {args.default}; payload sha256 {digest}')
 
 
