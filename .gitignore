@@ -61,3 +61,8 @@ local.toml
 
 # Generated from the vendor TFA container (scripts/prepare-salami-tfa.py)
 /package/SalamiTfaConfig.h
+
+# iOSOnAnd tracker: keys, the CLI and its offline queue stay out of Git
+.env.*
+cli.mjs
+TRACKER_QUEUE.md

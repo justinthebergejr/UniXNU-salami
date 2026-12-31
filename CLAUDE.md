@@ -60,3 +60,7 @@ boot (paired with `idevicepair pair`), crash reports with `idevicecrashreport -e
 4. Not tried yet: `sheng-keep-os` power-off.
 5. Corner radius: `display-corner-radius` in board.toml is a 36 pt guess; tune by eye.
 6. Set aside for later: iOS shows plugging in and unplugging more slowly than Android and SteamOS do; it should feel native. Compare with how SteamOS (slot B) detects it.
+
+## iOSOnAnd tracker
+
+After a phone boot or release, follow "iOSOnAnd tracker" in AGENTS.md and the `iosonand-tracker` skill.

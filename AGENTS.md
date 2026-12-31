@@ -60,3 +60,15 @@ For storage, also read the [UFS guide](https://unixnu.com/porting/ufs).
 Update each affected area's findings or evidence with its code change.
 The documentation site renders this same record. Follow its schema and
 completion levels for both maintainer and agent work.
+
+## iOSOnAnd tracker
+
+This port is at https://hackios.appaiproxy.com/device/oneplus-11-5g (repo justinthebergejr/UniXNU-salami, phone oneplus-11-5g).
+Follow the `iosonand-tracker` skill (`.claude/skills/iosonand-tracker/SKILL.md`; latest at https://hackios.appaiproxy.com/SKILL.md):
+
+- Keep `cli.mjs` outside the repo (`~/.local/share/iosonand/cli.mjs`). Read it and check its sha256 before running it.
+- Ask the user once how tracker updates and release posts should go (`auto`, `ask` or `off`, in `~/.config/iosonand/agent-prefs.json`).
+  Update after a phone boot or release as they chose.
+- Always ask before uploading any image or video, and show the file and caption first, even when updates are set to `auto`.
+- Only claim what a log, capture or pushed doc shows. Never include personal data, vendor files or keys.
+- Don't run `porting-apply` for this phone: `porting.toml` still holds aston's and sheng's evidence.
