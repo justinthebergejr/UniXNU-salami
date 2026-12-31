@@ -38,6 +38,9 @@
 // the CPUs, at the lowest L3 level at or above the highest of the domains' frequency shares of their maxima (1: mode 3's highest L3 level).
 // Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
 // runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
+// Memory speed: mode 4 also asks for main memory and system cache bandwidth (MemoryVote.h), through TCS 2 of the apps RSC, from 25 s after boot,
+// when the other users of that TCS have set their rails. `sheng-membw=<n>` (default 1): 0 asks for nothing, as before; 2 always the highest step.
+// Fastest core: `sheng-prime-core` (default 1) makes the scheduler prefer CPU 7, the X3 (salami_prefer_core, patches/xnu-12377/salami-prefer-core.patch); 0 as before.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -45,9 +48,18 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include "CpuFreqPolicy.h"
+#include "MemoryVote.h"
+#include "AppsSmmuLock.h"
+#include "QcomRpmh.h"
+#include "TouchBoard.h"
 
 extern "C" {
 char native_cpufreq_row[120];
+// Memory votes: [0] state (0 off, 1 ready, 2 voting, negative: the check that stopped it), [1] step now, [2] votes sent, [3] failed ones, [4] MC0's
+// unit, [5] SH0's unit, [6] MC0's vote now, [7] the longest answer in us, [8..10] windows spent at each step, [11] both width | domain << 16 (MC0)
+volatile int32_t native_memory_vote[12];
+volatile int32_t native_prime_core;   // 0 not asked, 1 preferred, negative: refused
+int salami_prefer_core(unsigned cpu) __attribute__((weak_import));
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
@@ -228,6 +240,104 @@ void setLevel(unsigned d, unsigned at) {
     w.votedKHz = gLevels[d].khz[at];
 }
 
+struct Bcm {uint32_t address, unit; uint8_t domain;};
+Bcm gBcm[2];   // SH0, MC0
+Window gRsc;
+QcomRscLayout gRscLayout;
+unsigned gMemoryMode = 1, gPrimeCore = 1;
+
+bool memoryPrepare() {
+    volatile int32_t *m = native_memory_vote;
+    auto *db = static_cast<uint8_t *>(IOMallocData(TB_CMD_DB_SIZE));
+    if (!db) {m[0] = -1; return false;}
+    IODeviceMemory *memory = IODeviceMemory::withRange(TB_CMD_DB, TB_CMD_DB_SIZE);
+    IOMemoryMap *source = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    if (!source) {IOFreeData(db, TB_CMD_DB_SIZE); m[0] = -2; return false;}
+    for (uint32_t i = 0; i < TB_CMD_DB_SIZE; i += 4) {
+        const uint32_t w = rd32((uintptr_t)source->getVirtualAddress(), i);
+        memcpy(db + i, &w, 4);
+    }
+    source->release();
+    static const char *const names[2] = {"SH0", "MC0"};
+    bool found = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        // The manager's record: u32 unit, u16 width, u8 voltage domain.
+        QcomRpmhResource r;
+        if (qcom_cmd_db_find(db, TB_CMD_DB_SIZE, names[i], &r) || r.level_count < 3) {found = false; break;}
+        gBcm[i] = {r.address, r.levels[0] | (uint32_t)r.levels[1] << 16, (uint8_t)(r.level_count > 3 ? r.levels[3] : 0)};   // the reader drops a trailing 0
+        if (!gBcm[i].unit) found = false;
+        m[5 - i] = (int32_t)gBcm[i].unit;
+        if (i) m[11] = r.levels[2] | (int32_t)gBcm[i].domain << 16;
+    }
+    IOFreeData(db, TB_CMD_DB_SIZE);
+    if (!found) {m[0] = -3; return false;}
+    memory = IODeviceMemory::withRange(TB_RSC_DRV2, 0x10000);
+    gRsc.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    if (!gRsc.map) {m[0] = -4; return false;}
+    gRsc.va = (uintptr_t)gRsc.map->getVirtualAddress();
+    gRscLayout = qcom_rsc_layout(rd32(gRsc.va, 0));
+    m[0] = 1;
+    return true;
+}
+
+bool memoryVote(unsigned step) {
+    const uint32_t tcs = TB_RSC_TCS + gRscLayout.tcs_stride * TB_RSC_TOUCH_TCS;
+    AppsSmmuLock owner;   // TCS 2 is shared with the touch, slider and microphone rails
+    if (!owner.ready()) return false;
+    // In use by an owner without the lock: leave it alone, the next window asks again.
+    if (!rd32(gRsc.va, tcs + gRscLayout.status) || rd32(gRsc.va, tcs + gRscLayout.cmd_enable)) return false;
+    uint32_t addresses[2], values[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        addresses[i] = gBcm[i].address;
+        values[i] = memory_command(memory_vote(kMemoryMBps[step], gBcm[i].unit), i == 1 || gBcm[0].domain != gBcm[1].domain);
+    }
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gRscLayout, TB_RSC_TOUCH_TCS, addresses, values, 2, writes, 16);
+    if (!n) return false;
+    for (unsigned i = 0; i < n; ++i) wr32(gRsc.va, TB_RSC_TCS + writes[i].offset, writes[i].value);
+    bool idle = false;
+    unsigned waited = 0;
+    for (; waited < 20000 && !idle; waited += waited < 200 ? 10 : 1000) {
+        if (waited < 200) IODelay(10); else IOSleep(1);
+        idle = rd32(gRsc.va, tcs + gRscLayout.status) != 0;
+    }
+    const unsigned m = qcom_rpmh_finish(&gRscLayout, TB_RSC_TOUCH_TCS, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr32(gRsc.va, TB_RSC_TCS + writes[i].offset, writes[i].value);
+    if ((int32_t)waited > native_memory_vote[7]) native_memory_vote[7] = (int32_t)waited;
+    return idle;
+}
+
+void memoryWindow(unsigned busy, bool touch, bool frames) {
+    static unsigned now = kMemorySteps, quiet, refused;   // kMemorySteps: nothing asked for yet
+    volatile int32_t *m = native_memory_vote;
+    if (!gMemoryMode || m[0] < 0) return;
+    if (!m[0]) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        if (ns < 25000000000ull || !memoryPrepare()) return;
+    }
+    unsigned step = gMemoryMode >= 2 ? (unsigned)kMemoryHigh : memory_step(now == kMemorySteps ? (unsigned)kMemoryMid : now, busy, touch, frames, &quiet);
+    if (step != now) {
+        if (memoryVote(step)) {
+            now = step; refused = 0;
+            m[0] = 2; m[1] = (int32_t)step; m[2] = m[2] + 1; m[6] = (int32_t)memory_vote(kMemoryMBps[step], gBcm[1].unit);
+        } else {
+            m[3] = m[3] + 1;
+            if (++refused >= 100) m[0] = -5;   // no answer over and over: stop asking, the last vote stays
+        }
+    }
+    if (now < kMemorySteps) m[8 + now] = m[8 + now] + 1;
+}
+
+void primeCore() {
+    if (!gPrimeCore || native_prime_core || !&salami_prefer_core) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    if (ns >= 25000000000ull) native_prime_core = salami_prefer_core(kCpus - 1) ? -1 : 1;
+}
+
 void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
@@ -239,6 +349,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    uint32_t lastSent = submits, drawn = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     for (;;) {
@@ -261,6 +372,14 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const bool framing = t < frameEnd;
+        // For the memory step only: work reached the GPU in two of the last four windows, whatever sheng-cpufreq-frame-ms says about the CPUs.
+        bool drawing = false;
+        if (&native_adreno_method_stats) {
+            const uint32_t sent = native_adreno_method_stats[5][0];
+            drawn = ((drawn << 1) | (sent != lastSent)) & 15;
+            lastSent = sent;
+            drawing = __builtin_popcount(drawn) >= 2;
+        }
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
@@ -350,6 +469,8 @@ void governorThread(void *, wait_result_t) {
             }
         }
         IOLockUnlock(gLock);
+        primeCore();
+        memoryWindow((unsigned)(busy[1] > busy[2] ? busy[1] : busy[2]), boost, drawing);
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
             const uint32_t n = __atomic_fetch_add(&native_cpufreq_count, 1u, __ATOMIC_RELAXED);
             ring[n & (kCpuFreqRing - 1)] = rec;
@@ -396,6 +517,8 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("sheng-cpufreq-pfloor-pct", &gPFloorPct, sizeof(gPFloorPct));
     PE_parse_boot_argn("sheng-cpufreq-hispeed-pct", &gHispeedPct, sizeof(gHispeedPct));
     PE_parse_boot_argn("sheng-cpufreq-l3", &gL3Mode, sizeof(gL3Mode));
+    PE_parse_boot_argn("sheng-membw", &gMemoryMode, sizeof(gMemoryMode));
+    PE_parse_boot_argn("sheng-prime-core", &gPrimeCore, sizeof(gPrimeCore));
     if (gPFloorPct > 100) gPFloorPct = 100;
     if (gHispeedPct > 100) gHispeedPct = 100;
     if (!mode || gLock) return;

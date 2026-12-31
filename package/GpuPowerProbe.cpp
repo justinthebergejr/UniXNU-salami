@@ -1379,7 +1379,15 @@ void publishMetal() {
     if (!accelerator->init()) {accelerator->release(); gMetalStatus = kIOReturnError; return;}
     // The two keys the original _MTLRegisterDevices helper reads. The plugin name is ours: the bundle exists only through the
     // addon mount, and no Apple device identity (gpu,t8011 and the like) is claimed.
-    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    // sheng-gpu-native=1 (default 0, an experiment): UniXNU's NativeMetal instead, carried as a second bundle (scripts/aston-runtime-overlays.py).
+    // The wallpaper extensions keep AdrenoMetal then: opening the lock screen gallery with them on NativeMetal froze the phone (2026-12-30, twice).
+    // native-posters=1 gives them NativeMetal too.
+    unsigned native = 0, posters = 0;
+    PE_parse_boot_argn("sheng-gpu-native", &native, sizeof native);
+    PE_parse_boot_argn("native-posters", &posters, sizeof posters);
+    if (native == 1 && posters != 1) accelerator->setProperty("MetalPluginNamePosters", "NativeAdrenoMetal");
+    accelerator->setProperty("MetalPluginName", native == 1 ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal");
+    printf("salami: graphics driver %s\n", native != 1 ? "AdrenoMetal" : posters == 1 ? "NativeMetal (test)" : "NativeMetal (test), wallpapers AdrenoMetal");
     // Every process that opens this accelerator gets it in place of the sandbox verdict ("*", patches/xnu/zzw-native-adreno-sandbox-grant.patch):
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");

@@ -1,0 +1,122 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 539a785..763df7b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3284,7 +3284,13 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+ static void nm_v2_ws_register_queue(id queue);
+ static void nm_v2_ws_drain_pending_submits(void);
+ 
++#include "SalamiScreenFormat.h"
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
++#if defined(__arm64e__) && TARGET_OS_IPHONE
++    salami_screen::plainSurfaces();
++    if (strcmp(getprogname(), "backboardd") == 0)
++        salami_screen::plainScreen(nm_v2_bootarg_set("fb-bgra=1"), !nm_v2_bootarg_set("protected-screen=0"));
++#endif
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+ 
+     // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+diff --git a/objc/NativeAdrenoMetalV2/SalamiScreenFormat.h b/objc/NativeAdrenoMetalV2/SalamiScreenFormat.h
+new file mode 100644
+index 0000000..363025b
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/SalamiScreenFormat.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 NativeMetal contributors (AdrenoMetal, NativeAdrenoMetalPlugin.mm)
++// The render server's screen format for a display path that takes plain 8-bit BGRA rows (boot argument fb-bgra=1), taken from AdrenoMetal.
++// Without it QuartzCore picks a 64-bit half-float screen ('RGhA') when the panel reports headroom, and may compress it.
++#pragma once
++#include <TargetConditionals.h>
++#if defined(__arm64e__) && TARGET_OS_IPHONE
++#include <libkern/OSCacheControl.h>
++#include <os/log.h>
++#include <ptrauth.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++namespace salami_screen {
++static bool readTask(uintptr_t address, void *out, size_t size) {
++    vm_size_t got = 0;
++    return vm_read_overwrite(mach_task_self(), address, size, (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
++}
++static bool writeTask(uintptr_t address, const void *data, size_t size) {
++    return vm_write(mach_task_self(), address, (vm_offset_t)data, (mach_msg_type_number_t)size) == KERN_SUCCESS;
++}
++struct QuartzCoreSites {
++    uint8_t uuid[16];
++    uintptr_t renderServerStart;   // _CARenderServerStart, for the slide
++    uintptr_t framebufferBranch;   // the `tbnz w8, #0` of IOMFBDisplay::framebuffer_pixel_format on the virtualized byte
++    uintptr_t debugValues;         // the float debug options; index 21 the EDR headroom override, 81 the FP16 threshold
++    uintptr_t debugOptions;        // _ca_debug_options; +128 CA_FORCE_FP16_FRAMEBUFFER, +156 CA_ALLOW_EDR_MIRRORING
++    uintptr_t virtualized;         // the device-is-virtualized byte
++    uintptr_t virtualizedKey;      // the constant CFString naming it
++    uintptr_t protectedBranch;     // the `b.eq` of CA::Render::Update::add_context past marking the update protected; 0: not looked up
++};
++static const QuartzCoreSites kQuartzCoreSites[] = {
++    // iPadOS 27.0.1 24A446 (iPad17,1-4) CE33B2BA-2EBB-3B58-A04E-1953E12112AE
++    {{0xce, 0x33, 0xb2, 0xba, 0x2e, 0xbb, 0x3b, 0x58, 0xa0, 0x4e, 0x19, 0x53, 0xe1, 0x21, 0x12, 0xae},
++     0x1846dce88, 0x184461928, 0x1e7020fc0, 0x1e702116c, 0x1e701bdd9, 0x1e9021680, 0},
++    // iOS 27.0.1 24A446 (iPhone17,2) 1892D244-891C-3C95-A09A-2810410FDCF8
++    {{0x18, 0x92, 0xd2, 0x44, 0x89, 0x1c, 0x3c, 0x95, 0xa0, 0x9a, 0x28, 0x10, 0x41, 0x0f, 0xdc, 0xf8},
++     0x1846dce88, 0x184461928, 0x1e7024fc0, 0x1e702516c, 0x1e701fdd9, 0x1e9025680, 0x184446efc},
++};
++// The running cache's entry and its slide, or null: then nothing is read or written by address. A candidate's slide comes from
++// CARenderServerStart; the cache header at the slid 0x180000000 must then carry dyld's magic and that entry's UUID.
++static const QuartzCoreSites *quartzCoreSites(uintptr_t *slide) {
++    void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
++    if (!start) return nullptr;
++    const uintptr_t at = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer);
++    for (const QuartzCoreSites &sites : kQuartzCoreSites) {
++        const uintptr_t candidate = at - sites.renderServerStart;
++        uint8_t header[0x68] = {};
++        if (!readTask(0x180000000 + candidate, header, sizeof header)) continue;
++        if (memcmp(header, "dyld_v1  arm64e", 16) || memcmp(header + 0x58, sites.uuid, sizeof sites.uuid)) continue;
++        *slide = candidate;
++        return &sites;
++    }
++    return nullptr;
++}
++[[maybe_unused]] static unsigned patchInstruction(uintptr_t site, uint32_t expected, uint32_t wanted, unsigned base) {
++    uint32_t word = 0;
++    if (!readTask(site, &word, sizeof word)) return base;
++    if (word == wanted) return base | 2;
++    if (word != expected) return base | 1;
++    const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
++    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return base + 0x11;
++    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&wanted, sizeof wanted) == KERN_SUCCESS;
++    const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
++    sys_icache_invalidate((void *)site, sizeof wanted);
++    if (!wrote) return base + 0x12;
++    if (!restored) return base + 0x13;
++    return base | 2;
++}
++// In every process: surfaces this GPU reads or writes are plain rows.
++static void plainSurfaces() {
++    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++}
++// In the render server, before its first frame.
++static void plainScreen(bool bgra, bool ordinaryWhenProtected) {
++    setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
++    setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
++    setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
++    setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
++    uintptr_t slide = 0;
++    const QuartzCoreSites *sites = quartzCoreSites(&slide);
++    if (!sites) {
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: screen format: this QuartzCore is not known, environment only");
++        return;
++    }
++    const float one = 1.0f, never = 1e30f;
++    const uint8_t off = 0;
++    const bool a = writeTask(sites->debugValues + 21 * sizeof(float) + slide, &one, sizeof one);
++    const bool b = writeTask(sites->debugValues + 81 * sizeof(float) + slide, &never, sizeof never);
++    const bool c = writeTask(sites->debugOptions + 156 + slide, &off, sizeof off);
++    const unsigned format = bgra ? patchInstruction(sites->framebufferBranch + slide, 0x37000608, 0xd503201f, 0x6E40) : 0;
++    const unsigned protect = ordinaryWhenProtected && sites->protectedBranch ?
++        patchInstruction(sites->protectedBranch + slide, 0x540000e0, 0x14000007, 0x6E60) : 0;
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: screen format: options %d%d%d branch 0x%x (0x6e42 is patched) protected 0x%x (0x6e62 is patched)",
++           a, b, c, format, protect);
++}
++}
++#endif

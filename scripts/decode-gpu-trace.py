@@ -78,6 +78,9 @@ def frontend_details(blob):
         if kind==1:
             rows.append(dict(name='command_summary',sequence=seq,created_us=t0,committed_us=t1,scheduled_us=t2,completed_us=t3,
                              passes=a,draws=b,kpx=c,blits=d,creator_thread=tid,creator_cpu_begin=cpu0,creator_cpu_commit=cpu1,commit_thread=tid2))
+        elif kind==5:   # NBTraceSwap: one frame on its way to the scanout, result 0 = the copy succeeded
+            rows.append(dict(name='scanout',sequence=a,offered_us=t0,copied_us=t1,completed_us=t2,result=b,
+                             copy_us=t1-t0 if t1>=t0 else None,complete_us=t2-t1 if t2>=t1 else None))
         elif kind==7:
             rows.append(dict(name='gpu_pass',us=t0,sequence=t1,width=a&65535,height=a>>16,mode=b&255,
                              colors=(b>>8)&255,flags=(b>>16)&255,draws=c&65535,format=c>>16,kpx=d,

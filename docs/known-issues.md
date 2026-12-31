@@ -44,8 +44,36 @@ the CPU, 80 to 112 ms a frame. SpringBoard also retries the missing CommCenter o
 ### 6. Smoothness
 
 Scrolling the test app's grid of shadowed, animated tiles looks laggy (2026-12-29), although the app itself gets 60 updates a second. About 17 frames a second under
-a finger in the diagnostic capture, which included the keyboard loop of #3. Next: compare GENI and GPIO touch with the same
-scroll (touch-thread CPU time, failures, frame timing). The GENI test needs I²C firmware and FIFO support on SE4.
+a finger in the diagnostic capture of 2026-12-04, which included the keyboard loop of #3. Read again with a report that knows the GPU copy path: 43% of
+its frames were on time, and the late ones waited mostly before the render server sent work to the GPU (27 ms, against 15), less in the GPU (10 ms, against 6).
+
+Waiting in apps, found with the new test pages on 2026-12-30: Swift's `Task.sleep` never came back. Its library has Apple's 24 MHz clock built in and this phone's
+runs at 19.2 MHz, so a wait ended late by a quarter of the time since the start. `text-fixup1` (built-in boot argument) corrects the conversion; confirmed
+on the phone the same day (never before, 0.8 s after, for half a second asked). *Waiting half a second* in Salami Test checks it each time the app opens.
+
+*Run all*, first run (2026-12-30, 14 GB entry, new touch), frames handed to the display per second: turning symbols, shadows, glass and full screen 60; plain list,
+flat tiles and gradients 54 to 57; symbols 46; dragging 50; *Everything* (turning symbols with shadows, under glass) 18. The app itself was on time on all pages. During
+*Everything* half the copies took under 8 ms and the GPU was busy about half the time. A *record performance* start (2026-12-30) showed why: 196 render passes and
+669 draws a frame at 17.8 frames per second, the GPU 41% busy, and the render server's encoding thread working without a break. About a third of that thread's
+samples sat at the first write to a new page or in `madvise`: iOS's allocator returns freed 4 to 32 KiB blocks to the kernel at once, and each pass asks for the
+same sizes again. The driver now keeps up to 12 MB of such blocks (3 MB in an app) for reuse (`block-pool=0` turns it off); with it
+*Everything* runs at a steady 20.0 (kernel frame counts, 2026-12-30, 39 of 41 frames held for exactly three refreshes). Two more changes were on the phone for one
+*Run all* on 2026-12-30: most pages held 60, *Everything* gave 17.5 to 18 (single runs, the earlier one after much longer use, so no change is proven). Memory was at the highest step and
+no request was refused; the fastest core was preferred but only 7% busy, and the middle cores, 59% busy, averaged 1.8 GHz: why they do not run faster is the next question. The changes: that thread ran on the middle
+cores while the fastest one was mostly idle, so the scheduler now prefers that core (`sheng-prime-core`); and nothing asked for main memory speed, so the CPU
+governor now does (`sheng-membw`). Whether slow memory held anything back is a guess until *old speed* and *iOS (12GB)* are compared. The kernel log's clock was 23 to 24 s behind the app's (matched through the ten-second frame counts). Touch over the whole
+start: 6889 reports, 1.8 ms to read one, at most 0.4 ms from interrupt to read, none dropped, no bus errors, none more than 12 ms apart.
+
+Installed 2026-12-30, not yet compared with the old touch: touch is read as soon as the controller has a report instead of every 8 ms, outdated movement is dropped, and
+one bus error no longer leaves the bus slow until the restart (`sheng-touch-smooth`; boot menu: *old touch*). Frame and touch times are now counted in every
+start ([development notes](development.md#logs)). The first counts, right after a start: 7 of 227 and
+5 of 83 copies to the screen took longer than a refresh, and cleaning CPU-drawn surfaces took 28 to 60 ms in ten seconds. Next: the same *Run all* with the new
+and old touch at 12 GB, then the hardware touch bus.
+
+The display hardware may be able to do the scaling to 1080x2412 instead of the GPU, which would save a copy of every frame. It would not be sharper: the phone's own
+device tree lists 1080x2412 (60, 90 and 120 Hz) and 1440x3216 as separate panel modes, 60 Hz at 1080x2412 marked as the default, and in the smaller mode the panel enlarges
+the picture itself. A sharper picture needs the panel switched to 1440x3216, with OnePlus's own commands. One DSI link, DSC 1.1 with two slices, 8 bits per pixel; the
+default layout uses two mixers. Which mode really runs is read from the `[dpu]` rows, not known yet.
 
 ### 18. Bluetooth audio
 
@@ -96,7 +124,7 @@ iOS gives up before asking it.
 ### 32. Emoji key off screen
 
 The keyboard's emoji key is always half off the left edge, its center at the edge itself. The black bars in Discord were a separate problem, solved by giving iOS the
-16 Pro Max's own screen size (440x956 points instead of 440x982; boot menu: *old screen size*), confirmed 2026-12-29. The key didn't move with it, so the size isn't its cause.
+16 Pro Max's own screen size (440x956 points instead of 440x982; the old size is `fb-logical-h=2946`), confirmed 2026-12-29. The key didn't move with it, so the size isn't its cause.
 
 **Next:** see how iOS places that key. Its inset comes out as 0; the corner radius that board.toml sets ([#4](#4-corner-radius)) is one thing to check, not proven.
 

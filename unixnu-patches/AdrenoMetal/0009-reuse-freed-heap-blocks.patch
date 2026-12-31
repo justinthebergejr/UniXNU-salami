@@ -1,0 +1,153 @@
+diff --git a/bridge/RustPacBoundary.c b/bridge/RustPacBoundary.c
+index 7a190db..a653238 100644
+--- a/bridge/RustPacBoundary.c
++++ b/bridge/RustPacBoundary.c
+@@ -18,6 +18,7 @@
+ #include <unwind.h>
+ #include <mach-o/dyld.h>
+ #include <vulkan/vulkan.h>
++#include "../BlockPool.h"
+ 
+ #define NMB_STRIP(f) ptrauth_strip((void *)(f), ptrauth_key_function_pointer)
+ #define NMB_SIGN(f) ptrauth_sign_unauthenticated(NMB_STRIP(f), ptrauth_key_function_pointer, 0)
+@@ -52,6 +53,25 @@ _Unwind_Reason_Code nmb_pac_Unwind_Backtrace(void *trace, void *context)
+     return _Unwind_Backtrace((_Unwind_Trace_Fn)NMB_SIGN(trace), context);
+ }
+ 
++// ---- The heap: freed blocks of the render path are reused (BlockPool.h) ----
++// Rust's system allocator: its malloc, realloc and free are renamed to these (build-adreno-metal-plugin.py).
++void *nmb_pool_malloc(size_t bytes) {return block_pool_malloc(bytes);}
++void *nmb_pool_realloc(void *p, size_t bytes) {return block_pool_realloc(p, bytes);}
++void nmb_pool_free(void *p) {block_pool_free(p);}
++// Turnip's: the callbacks its instance is created with, which its device and every object inherit. No caller asks for more than malloc's 16.
++static void *poolAllocate(void *user, size_t bytes, size_t alignment, VkSystemAllocationScope scope)
++{
++    (void)user; (void)scope;
++    return alignment > 16 ? NULL : block_pool_malloc(bytes);
++}
++static void *poolReallocate(void *user, void *p, size_t bytes, size_t alignment, VkSystemAllocationScope scope)
++{
++    (void)user; (void)scope;
++    return alignment > 16 ? NULL : block_pool_realloc(p, bytes);
++}
++static void poolFree(void *user, void *p) {(void)user; block_pool_free(p);}
++static const VkAllocationCallbacks gPoolCallbacks = {.pfnAllocation = poolAllocate, .pfnReallocation = poolReallocate, .pfnFree = poolFree};
++
+ // ---- Vulkan: the debug messenger callback the runtime installs ----
+ static PFN_vkGetInstanceProcAddr gGetInstanceProcAddr;
+ static PFN_vkCreateInstance gCreateInstance;
+@@ -79,7 +99,7 @@ static VkResult wrapCreateInstance(const VkInstanceCreateInfo *info, const VkAll
+ {
+     void *saved[8];
+     const unsigned count = info ? signChain(info->pNext, saved, 8) : 0;
+-    const VkResult result = gCreateInstance(info, allocator, instance);
++    const VkResult result = gCreateInstance(info, allocator ? allocator : block_pool_on() ? &gPoolCallbacks : NULL, instance);
+     if (info) restoreChain(info->pNext, saved, count);
+     return result;
+ }
+diff --git a/BlockPool.h b/BlockPool.h
+new file mode 100644
+index 0000000..c1bc6b2
+--- /dev/null
++++ b/BlockPool.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// A small cache of freed heap blocks for the render path. iOS's allocator gives the pages of a freed 4 to 32 KiB block straight back to the
++// kernel (_xzm_xzone_free_block_to_small_chunk calls madvise), and a render pass frees and asks for the same few sizes again at once: each
++// time the kernel finds and clears new pages. On salami about a third of the render server's encoding thread went there
++// (Salami Test, Everything, 2026-12-30: 196 passes a frame). A block kept here is still a plain malloc block, so it may come from or go to
++// malloc, realloc and free directly. The cache is bounded (kBlockPoolBytes) and serves 4 KiB to 256 KiB. block-pool=0 on the boot line turns it off.
++#pragma once
++#include <malloc/malloc.h>
++#include <os/lock.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/sysctl.h>
++
++enum {kBlockPoolMin = 4096, kBlockPoolMax = 256 * 1024, kBlockPoolClasses = 25, kBlockPoolSlots = 512};
++static const size_t kBlockPoolBytes = 12u << 20, kBlockPoolAppBytes = 3u << 20;   // all classes together: the render server, any other process
++struct block_pool_class {os_unfair_lock lock; uint32_t count; void *block[kBlockPoolSlots];};
++static struct block_pool_class block_pool_classes[kBlockPoolClasses];
++static _Atomic size_t block_pool_held, block_pool_limit;
++static _Atomic uint64_t block_pool_hits, block_pool_misses;
++
++// Four classes to each doubling: 4, 5, 6, 7, 8, 10, 12, 14, 16 KiB and so on to 256 KiB.
++static inline size_t block_pool_size(unsigned c) {return ((size_t)(4 + (c & 3)) << 10) << (c >> 2);}
++// The largest class that a block of `bytes` can serve; bytes is at least kBlockPoolMin.
++static inline unsigned block_pool_floor(size_t bytes) {
++    const unsigned top = 63 - (unsigned)__builtin_clzll(bytes);
++    return (top - 12) * 4 + (unsigned)((bytes >> (top - 2)) & 3);
++}
++static inline bool block_pool_on(void) {
++    static _Atomic int state;   // 0 not read yet, 1 on, 2 off; reading it twice gives the same answer
++    int s = atomic_load_explicit(&state, memory_order_acquire);
++    if (!s) {
++        char line[1100] = " ";
++        size_t n = sizeof line - 3;
++        s = 1;
++        if (!sysctlbyname("kern.bootargs", line + 1, &n, NULL, 0)) {
++            strlcat(line, " ", sizeof line);
++            if (strstr(line, " block-pool=0 ")) s = 2;
++        }
++        const char *name = getprogname();
++        atomic_store_explicit(&block_pool_limit, name && strcmp(name, "backboardd") ? kBlockPoolAppBytes : kBlockPoolBytes, memory_order_relaxed);
++        atomic_store_explicit(&state, s, memory_order_release);
++    }
++    return s == 1;
++}
++// A block of at least `bytes`, or NULL when the size is not the pool's (the caller then asks the allocator itself).
++static inline void *block_pool_take(size_t bytes, void *(*make)(size_t)) {
++    if (bytes < kBlockPoolMin || bytes > kBlockPoolMax || !block_pool_on()) return NULL;
++    unsigned c = block_pool_floor(bytes);
++    if (block_pool_size(c) < bytes) ++c;
++    struct block_pool_class *k = &block_pool_classes[c];
++    void *p = NULL;
++    os_unfair_lock_lock(&k->lock);
++    if (k->count) p = k->block[--k->count];
++    os_unfair_lock_unlock(&k->lock);
++    if (p) {
++        atomic_fetch_sub_explicit(&block_pool_held, block_pool_size(c), memory_order_relaxed);
++        atomic_fetch_add_explicit(&block_pool_hits, 1, memory_order_relaxed);
++        return p;
++    }
++    atomic_fetch_add_explicit(&block_pool_misses, 1, memory_order_relaxed);
++    return make(block_pool_size(c));
++}
++// True when the pool kept the block; false: the caller frees it.
++static inline bool block_pool_give(void *p) {
++    if (!p) return false;
++    const size_t bytes = malloc_size(p);
++    if (bytes < kBlockPoolMin || bytes > kBlockPoolMax + kBlockPoolMax / 4 || !block_pool_on()) return false;
++    unsigned c = block_pool_floor(bytes);
++    if (c >= kBlockPoolClasses) c = kBlockPoolClasses - 1;
++    const size_t size = block_pool_size(c);
++    if (atomic_fetch_add_explicit(&block_pool_held, size, memory_order_relaxed) + size > atomic_load_explicit(&block_pool_limit, memory_order_relaxed)) {
++        atomic_fetch_sub_explicit(&block_pool_held, size, memory_order_relaxed);
++        return false;
++    }
++    struct block_pool_class *k = &block_pool_classes[c];
++    bool kept = false;
++    os_unfair_lock_lock(&k->lock);
++    if (k->count < kBlockPoolSlots) {k->block[k->count++] = p; kept = true;}
++    os_unfair_lock_unlock(&k->lock);
++    if (!kept) atomic_fetch_sub_explicit(&block_pool_held, size, memory_order_relaxed);
++    return kept;
++}
++// malloc, free and realloc through the pool.
++static inline void *block_pool_malloc(size_t bytes) {void *p = block_pool_take(bytes, malloc); return p ? p : malloc(bytes);}
++static inline void block_pool_free(void *p) {if (!block_pool_give(p)) free(p);}
++static inline void *block_pool_realloc(void *p, size_t bytes) {
++    if (!p) return block_pool_malloc(bytes);
++    if (bytes < kBlockPoolMin || bytes > kBlockPoolMax || !block_pool_on()) return realloc(p, bytes);
++    const size_t had = malloc_size(p);
++    if (had >= bytes && had / 2 <= bytes) return p;   // it fits, and at most half of it is unused
++    void *q = block_pool_malloc(bytes);
++    if (!q) return NULL;
++    memcpy(q, p, had < bytes ? had : bytes);
++    block_pool_free(p);
++    return q;
++}

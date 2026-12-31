@@ -103,7 +103,12 @@ If you made the [12 GB boot image](docs/install.md#more-memory-optional), use `.
 | --- | --- |
 | iOS | Always, unless you need one of the others |
 | iOS (8GB), iOS (12GB) | iOS doesn't start, or misbehaves, with the most memory |
-| iOS - old screen size | The picture or touch is off. Some apps then have black bars |
+| iOS (12GB) - old speed | It got slower or less stable after an update |
+| iOS (12GB) - NativeMetal graphics (test) | You want to test a new graphics driver. The screen may stay black |
+| iOS (12GB) - old touch | Scrolling or taps got worse after an update |
+| iOS (12GB) - hardware touch bus (test) | You want to test another way of reading the touchscreen |
+| iOS (12GB) - no picture scaling (test) | You want to compare speed. Everything is laid out differently |
+| iOS (12GB) - record performance | You are [measuring speed](docs/development.md#logs). It is slower than normal |
 | iOS - no Bluetooth audio | iOS is slow, or the keyboard is missing |
 | iOS - no app vibration | The Home Screen keeps restarting, or sound got worse |
 | iOS + all Apple services (test) | You want to see if something missing, such as the AirPods card, appears. It may be slow |

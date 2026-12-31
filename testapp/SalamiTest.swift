@@ -14,7 +14,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct SalamiTestApp: App {
-    var body: some Scene { WindowGroup { Home() } }
+    var body: some Scene { WindowGroup { Home().task { checkWaiting() } } }
 }
 
 // MARK: - Results
@@ -48,6 +48,28 @@ enum Outcome: String { case pass = "PASS", fail = "FAIL", info = "INFO" }
         } else {
             try? data.write(to: url)
         }
+    }
+}
+
+// Waits on the uptime clock. Task.sleep(for:) counts on the clock that keeps running in sleep, and on the phone the pages that waited with
+// it never went on (2026-12-30); checkWaiting() finds out whether that clock is the reason.
+func pause(_ seconds: Double) async {
+    await withCheckedContinuation { done in DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { done.resume() } }
+}
+
+@MainActor func checkWaiting() {
+    var took: [String: Double] = [:]
+    let began = CACurrentMediaTime(), continuous = mach_continuous_time(), absolute = mach_absolute_time()
+    Task { try? await Task.sleep(for: .milliseconds(500)); took["Swift, continuous clock"] = CACurrentMediaTime() - began }
+    Task { try? await Task.sleep(for: .milliseconds(500), clock: .suspending); took["Swift, uptime clock"] = CACurrentMediaTime() - began }
+    Task { try? await Task.sleep(nanoseconds: 500_000_000); took["Swift, nanoseconds"] = CACurrentMediaTime() - began }
+    DispatchQueue.main.asyncAfter(wallDeadline: .now() + 0.5) { took["wall clock"] = CACurrentMediaTime() - began }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+        let names = ["Swift, continuous clock", "Swift, uptime clock", "Swift, nanoseconds", "wall clock"]
+        let text = names.map { "\($0) " + (took[$0].map { String(format: "%.2f s", $0) } ?? "never") }.joined(separator: "; ")
+        let ahead = Double(mach_continuous_time() - continuous) / Double(max(1, mach_absolute_time() - absolute))
+        Log.shared.add("Waiting half a second", names.allSatisfy { (took[$0] ?? 9) < 1 } ? .pass : .fail,
+                       text + String(format: "; continuous clock runs at %.3f, offset %lld", ahead, Int64(bitPattern: continuous &- absolute)))
     }
 }
 
@@ -278,7 +300,7 @@ struct Verdict: View {
             status = "Recording… speak now"
             var loudest: Float = -160
             for _ in 0..<50 {
-                try? await Task.sleep(for: .milliseconds(100))
+                await pause(0.1)
                 recorder.updateMeters()
                 loudest = max(loudest, recorder.peakPower(forChannel: 0))
                 level = max(0, (recorder.averagePower(forChannel: 0) + 60) / 60)
@@ -555,34 +577,215 @@ struct VideoTest: View {
 
 // MARK: - Smoothness
 
-final class FrameMeter: NSObject, ObservableObject {
+// Times the app's own turns. A slow graphics chip or display does not show here; the kernel log's "[cpu pace]" rows count the frames
+// that reached the display, and the lines in the report carry the clock (s since the phone started) to match the two.
+struct Pace {
+    var gaps: [Double] = []   // ms
+    func at(_ share: Double) -> Double {
+        let sorted = gaps.sorted()
+        return sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(share * Double(sorted.count)))]
+    }
+    var missed: Int { gaps.reduce(0) { $0 + max(0, Int(($1 / 16.667).rounded()) - 1) } }
+    var summary: String {
+        String(format: "%d turns, usual %.1f ms, 95%% %.1f, 99%% %.1f, longest %.0f, missed %d", gaps.count, at(0.5), at(0.95), at(0.99), gaps.max() ?? 0, missed)
+    }
+}
+
+@MainActor final class FrameMeter: NSObject, ObservableObject {
     @Published var text = "Measuring…"
+    private(set) var pace = Pace()
+    var onStep: ((CFTimeInterval) -> Void)?
     private var link: CADisplayLink?
-    private var last: CFTimeInterval = 0, worst: CFTimeInterval = 0, start: CFTimeInterval = 0, frames = 0, late = 0
+    private var last: CFTimeInterval = 0
+    private var shownAt: CFTimeInterval = 0
 
     func begin() {
+        guard link == nil else { return }
+        pace = Pace(); last = 0; shownAt = 0
         link = CADisplayLink(target: self, selector: #selector(step))
         link?.add(to: .main, forMode: .common)
     }
-    func end() { link?.invalidate(); link = nil }
+    func end() { link?.invalidate(); link = nil; onStep = nil }
 
     @objc private func step(_ link: CADisplayLink) {
-        if last == 0 { start = link.timestamp; last = link.timestamp; return }
-        let gap = link.timestamp - last
-        last = link.timestamp
-        frames += 1
-        worst = max(worst, gap)
-        if gap > 1.0 / 40 { late += 1 }
-        guard link.timestamp - start >= 10 else { return }
-        // The app's own turns, not frames on the glass: a slow graphics chip or display does not show here.
-        text = String(format: "App: %.0f updates a second, %d late, longest pause %.0f ms", Double(frames) / (link.timestamp - start), late, worst * 1000)
-        let line = text
-        Task { @MainActor in Log.shared.add("App updates", .info, line) }
-        start = link.timestamp; frames = 0; late = 0; worst = 0
+        // The time this turn really came, not the one it was meant for.
+        let now = CACurrentMediaTime()
+        if last > 0 { pace.gaps.append((now - last) * 1000) }
+        last = now
+        onStep?(now)
+        if now - shownAt >= 1, onStep == nil { shownAt = now; text = pace.summary }
+    }
+}
+
+enum Bench: String, CaseIterable, Identifiable {
+    case list = "Plain list", tiles = "Flat tiles", gradients = "Gradients", symbols = "Symbols", turning = "Turning symbols"
+    case shadows = "Shadows", glass = "Glass", all = "Everything", full = "Full screen", finger = "Your finger"
+    var id: String { rawValue }
+    var seconds: Double { self == .finger ? 15 : 6 }
+}
+
+// Finds the scroll view around it, so that a test can scroll by itself, and passes touches on untouched while timing them.
+struct ScrollDriver: UIViewRepresentable {
+    let found: (UIScrollView) -> Void
+    final class Finder: UIView {
+        var found: ((UIScrollView) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var view = superview
+            while let at = view, !(at is UIScrollView) { view = at.superview }
+            if let scroll = view as? UIScrollView { found?(scroll) }
+        }
+    }
+    func makeUIView(context: Context) -> Finder { let view = Finder(); view.found = found; view.isUserInteractionEnabled = false; return view }
+    func updateUIView(_ view: Finder, context: Context) {}
+}
+
+final class TouchTimer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    var gaps = Pace()
+    private var last: TimeInterval = 0
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { last = touches.first?.timestamp ?? 0 }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let touch = touches.first else { return }
+        for one in event.coalescedTouches(for: touch) ?? [touch] {
+            if last > 0, one.timestamp > last { gaps.gaps.append((one.timestamp - last) * 1000) }
+            last = one.timestamp
+        }
+    }
+    func gestureRecognizer(_ one: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+
+struct BenchPage: View {
+    let bench: Bench
+    let found: (UIScrollView) -> Void
+    private func color(_ i: Int) -> Color { Color(hue: Double(i % 40) / 40, saturation: 0.8, brightness: 1) }
+
+    @ViewBuilder private func tile(_ i: Int) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16)
+        let fade = LinearGradient(colors: [color(i), .black], startPoint: .top, endPoint: .bottom)
+        let star = Image(systemName: "star.fill").foregroundStyle(.white)
+        switch bench {
+        case .gradients: shape.fill(fade)
+        case .symbols: shape.fill(color(i)).overlay(star)
+        case .turning: shape.fill(color(i)).overlay(Turning())
+        case .shadows: shape.fill(color(i)).shadow(radius: 4)
+        case .all: shape.fill(fade).overlay(Turning()).shadow(radius: 4)
+        default: shape.fill(color(i))
+        }
+    }
+    struct Turning: View {
+        var body: some View {
+            TimelineView(.animation) { time in
+                Image(systemName: "star.fill").foregroundStyle(.white)
+                    .rotationEffect(.degrees(time.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2) * 180))
+            }
+        }
+    }
+
+    var body: some View {
+        if bench == .full {
+            TimelineView(.animation) { time in
+                let t = time.date.timeIntervalSinceReferenceDate
+                LinearGradient(colors: [Color(hue: t.truncatingRemainder(dividingBy: 4) / 4, saturation: 0.8, brightness: 1), .black],
+                               startPoint: UnitPoint(x: 0.5 + 0.5 * cos(t), y: 0), endPoint: UnitPoint(x: 0.5 - 0.5 * cos(t), y: 1))
+            }
+            .ignoresSafeArea()
+        } else {
+            ScrollView {
+                ScrollDriver(found: found).frame(height: 1)
+                if bench == .list || bench == .finger {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(0..<600) { i in
+                            HStack { Text("Row \(i)"); Spacer(); Text("\(i * 37 % 1000)").foregroundStyle(.secondary) }.padding().frame(height: 52)
+                            Divider()
+                        }
+                    }
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4)) {
+                        ForEach(0..<1200) { i in tile(i).frame(height: 80) }
+                    }
+                    .padding(.horizontal)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if bench == .glass || bench == .all {
+                    Text("Glass").frame(maxWidth: .infinity).frame(height: 180).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 30)).padding()
+                }
+            }
+        }
+    }
+}
+
+struct BenchRun: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var meter = FrameMeter()
+    @State private var at = 0
+    let benches: [Bench]
+    @State private var scroll: UIScrollView?
+    @State private var touch = TouchTimer()
+
+    var body: some View {
+        let bench = benches[at]
+        BenchPage(bench: bench) { view in
+            scroll = view
+            if bench == .finger { touch.cancelsTouchesInView = false; touch.delegate = touch; view.addGestureRecognizer(touch) }
+        }
+        .id(bench)
+        .overlay(alignment: .top) {
+            Text(bench == .finger ? "Drag slowly, then flick, until this closes" : "\(bench.rawValue) (\(at + 1) of \(benches.count)): don't touch")
+                .font(.footnote).padding(8).background(.black.opacity(0.7), in: Capsule()).foregroundStyle(.white)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button("Close") { Log.shared.append("-- \(bench.rawValue): closed by hand"); dismiss() }
+                .font(.body.bold()).padding(.horizontal, 20).padding(.vertical, 12)
+                .background(.black.opacity(0.7), in: Capsule()).foregroundStyle(.white).padding()
+        }
+        .task(id: at) { await run(bench) }
+        .onDisappear { meter.end(); UIApplication.shared.isIdleTimerDisabled = false }
+    }
+
+    private func run(_ bench: Bench) async {
+        UIApplication.shared.isIdleTimerDisabled = true
+        await pause(1)   // the page's first drawing is not part of the test
+        guard !Task.isCancelled else { return }
+        let began = CACurrentMediaTime()
+        meter.begin()
+        meter.onStep = { now in
+            guard bench != .finger, bench != .full, let scroll else { return }
+            // Down for half the time and back, 1500 points a second, from the clock: a late turn shows as a jump, as in a real scroll.
+            let half = bench.seconds / 2, t = (now - began).truncatingRemainder(dividingBy: bench.seconds)
+            let place = 1500 * (t < half ? t : bench.seconds - t)
+            scroll.contentOffset.y = min(place, max(0, scroll.contentSize.height - scroll.bounds.height))
+        }
+        await pause(bench.seconds)
+        let ended = CACurrentMediaTime(), pace = meter.pace
+        meter.end()
+        guard !Task.isCancelled else { return }
+        Log.shared.add("Pace: \(bench.rawValue)", .info, String(format: "%.1f to %.1f s: ", began, ended) + pace.summary)
+        if bench == .finger { Log.shared.add("Touch timing", .info, touch.gaps.gaps.isEmpty ? "no movement seen" : touch.gaps.summary) }
+        if at + 1 < benches.count { at += 1 } else { dismiss() }
     }
 }
 
 struct SmoothTest: View {
+    @State private var running = false
+    @State private var single: Bench?
+    var body: some View {
+        List {
+            Section {
+                Button("Run all (\(Int(Bench.allCases.reduce(0) { $0 + $1.seconds + 1 })) seconds)") { running = true }
+            } footer: { Text("Nine tests scroll by themselves. Only the last one is for your finger.") }
+            Section("One at a time") { ForEach(Bench.allCases) { bench in Button(bench.rawValue) { single = bench } } }
+            Section { NavigationLink("Scroll by hand and judge") { HandTest() } }
+        }
+        .navigationTitle("Smoothness")
+        .fullScreenCover(isPresented: $running) { BenchRun(benches: Bench.allCases) }
+        .fullScreenCover(item: $single) { BenchRun(benches: [$0]) }
+    }
+}
+
+struct HandTest: View {
     @StateObject private var meter = FrameMeter()
     @State private var shown = false
     var body: some View {

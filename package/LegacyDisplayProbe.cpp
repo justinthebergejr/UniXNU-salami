@@ -228,6 +228,36 @@ void native_legacy_vsync_observed(unsigned event,unsigned hz) {
         ring[n&65535]=(mach_absolute_time()<<3)|(event&7);
     }
 }
+// Frame pace, always counted (BootLog "[cpu pace]"): the time from one frame to the next, both taken when the frame goes to the display
+// (4 flip, 7 copy), in 60 Hz refreshes: 1 on time, 2, 3, 4 to 6, longer. A pause of 250 ms or more is a still screen and starts over.
+// [0..4] every frame, [5..9] those with a touch in the last 100 ms, [10] copies done, [11] failed, [12] copy us in all, [13] longest.
+extern "C" {
+volatile uint32_t native_legacy_pace[14];
+extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+}
+extern "C" void native_legacy_pace_observed(unsigned event) {
+    static uint64_t lastFrame,offered,lastTouch;static uint32_t touches;   // the display's work loop is the only caller
+    const uint64_t now=mach_absolute_time();
+    const auto us=[now](uint64_t from)->uint32_t {
+        uint64_t ns=0;absolutetime_to_nanoseconds(now-from,&ns);ns/=1000;return ns>0xffffffffull?0xffffffffu:uint32_t(ns);
+    };
+    if(event==9 || event==10) {
+        if(!offered)return;
+        const uint32_t took=us(offered);offered=0;
+        native_legacy_pace[event+1]=native_legacy_pace[event+1]+1;native_legacy_pace[12]=native_legacy_pace[12]+took;
+        if(took>native_legacy_pace[13])native_legacy_pace[13]=took;
+        return;
+    }
+    if(event!=4 && event!=7)return;
+    if(event==7)offered=now;
+    if(&native_hid_input_events && native_hid_input_events[6]!=touches){touches=native_hid_input_events[6];lastTouch=now;}
+    const uint32_t gap=lastFrame?us(lastFrame):0xffffffffu;
+    lastFrame=now;
+    if(gap>=250000)return;
+    const unsigned at=gap<25000?0:gap<41667?1:gap<58333?2:gap<108333?3:4;
+    native_legacy_pace[at]=native_legacy_pace[at]+1;
+    if(lastTouch && us(lastTouch)<100000)native_legacy_pace[5+at]=native_legacy_pace[5+at]+1;
+}
 extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     return snprintf(out,cap,"prepare calls=%u failures=%u retried=%u max_attempts=%u waited_ms=%llu vsync hz=%u sent=%llu arms=%llu idle=%llu late=%llu start=%llu refresh=%llu",
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,

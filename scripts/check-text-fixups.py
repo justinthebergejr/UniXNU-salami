@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every code fixup (board.toml text_fixups, and text-fixup0 of BootWatchdogPolicy.c) finds its original bytes in the iOS files.
+"""Every code fixup (board.toml text_fixups, and text-fixup0 and 1 of BootWatchdogPolicy.c) finds its original bytes in the iOS files.
 
 usage: check-text-fixups.py FOLDER...   (a mounted SystemOS image for the shared cache, and folders that hold VirtualAudio and BTAudioHALPlugin)"""
 import re
@@ -9,8 +9,8 @@ from pathlib import Path
 
 here = Path(__file__).resolve().parent.parent
 folders = [Path(a) for a in sys.argv[1:]]
-found = re.search(r'text-fixup0=(dyld\S+)', (here / 'package/BootWatchdogPolicy.c').read_text())
-fixups = tomllib.loads((here / 'board.toml').read_text())['payload']['text_fixups'] + ([found[1]] if found else [])
+found = re.findall(r'text-fixup\d=(dyld\S+)', (here / 'package/BootWatchdogPolicy.c').read_text())
+fixups = tomllib.loads((here / 'board.toml').read_text())['payload']['text_fixups'] + found
 bad = missing = 0
 for fixup in fixups:
     name, offset, old, new = fixup.split(',')

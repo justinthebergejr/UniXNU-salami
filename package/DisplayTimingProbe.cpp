@@ -41,8 +41,8 @@ unsigned gLevel;
 
 void dpuThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-dpu");
-    // After the render server has taken the display (the first desktop frame comes at about two minutes).
-    IOSleep(150000);
+    // After the render server has taken the display (salami shows the desktop well within a minute).
+    IOSleep(60000);
     IODeviceMemory *memory = IODeviceMemory::withRange(kMdp, kMdpBytes);
     IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
@@ -107,6 +107,19 @@ void dpuThread(void *, wait_result_t) {
         native_dpu_more[36] = rd(kIntf[0] + kFrameCount);
     }
     native_dpu_stats[0] = 3;
+    // The boot log's rows can be cut off when it is full, so the values also go to the kernel's message log.
+    for (unsigned p = 0; p < 10; ++p)
+        printf("[dpu] pipe %u size %x from %x stride %x format %x\n", p, native_dpu_pipes[4 * p], native_dpu_pipes[4 * p + 1], native_dpu_pipes[4 * p + 2],
+               native_dpu_pipes[4 * p + 3]);
+    for (unsigned i = 0; i < 2; ++i)
+        printf("[dpu] interface %u enable %x config %x frames %u to %u in %u us, lines %u of %u, tear check %x autorefresh %x\n", i + 1, native_dpu_stats[2 + 8 * i],
+               native_dpu_stats[3 + 8 * i], native_dpu_stats[5 + 8 * i], native_dpu_stats[6 + 8 * i], native_dpu_stats[18], native_dpu_stats[7 + 8 * i],
+               native_dpu_stats[8 + 8 * i], native_dpu_more[27 + 2 * i], native_dpu_more[28 + 2 * i]);
+    for (unsigned k = 0; k < 2; ++k)
+        printf("[dpu] vig %u source at %x out %x at %x operation %x ubwc %x\n", k, native_dpu_more[10 * k], native_dpu_more[10 * k + 1], native_dpu_more[10 * k + 2],
+               native_dpu_more[10 * k + 5], native_dpu_more[10 * k + 6]);
+    for (unsigned c = 0; c < 4; ++c)
+        printf("[dpu] control %u layer %x flush %x interface %x\n", c, native_dpu_pipes[42 + 3 * c], native_dpu_pipes[43 + 3 * c], native_dpu_pipes[44 + 3 * c]);
     map->release();
 }
 }  // namespace

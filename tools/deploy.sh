@@ -4,6 +4,7 @@
 #
 #   tools/deploy.sh            full cycle (the phone must be in recovery with ADB on before the write step; the script waits)
 #   tools/deploy.sh --no-build pack and write the current payload again
+#   tools/deploy.sh --no-start leave the phone in fastboot instead of starting iOS
 #   tools/deploy.sh --full     also write the OS and SystemOS windows (first install, or after the IPSW or the windows change)
 #   tools/deploy.sh --mem 8    give iOS 8 GiB instead of 14 (6 to 14; for this payload, no rebuild). More than 8 needs SALAMI_BOOT_IMG with the
 #                              tools/loader changes (default ../ios-12g.img), which take less when there is no such block
@@ -12,7 +13,7 @@
 set -euo pipefail
 BUILD=1 FULL=0 MEM=14
 while [ $# -gt 0 ]; do
-  case $1 in --no-build) BUILD=0 ;; --full) FULL=1 ;; --mem) MEM=${2:-}; shift ;; *) echo "unknown option $1"; exit 1 ;; esac
+  case $1 in --no-build) BUILD=0 ;; --full) FULL=1 ;; --no-start) START=0 ;; --mem) MEM=${2:-}; shift ;; *) echo "unknown option $1"; exit 1 ;; esac
   shift
 done
 case $MEM in 6|7|8|9|10|11|12|13|14) ;; *) echo "--mem takes 6 to 14"; exit 1 ;; esac
@@ -48,7 +49,12 @@ say "boot menu switches"
 python3 "$DEV/tools/salami-menu.py" "$WORK/payload/payload.img" --timeout 5 --default "${SALAMI_DEFAULT:-xnu}" \
   --variant 'v-8g|iOS (8GB)|darwinboot-mem=8' \
   --variant 'v-12g|iOS (12GB)|darwinboot-mem=12' \
-  --variant 'v-tall|iOS - old screen size|fb-logical-h=2946' \
+  --variant 'v-oldspeed|iOS (12GB) - old speed|darwinboot-mem=12 sheng-membw=0 sheng-prime-core=0 block-pool=0' \
+  --variant 'v-perf|iOS (12GB) - record performance|darwinboot-mem=12 !log-sys !log-wifi !log-audio log-input=1 log-display=1 sheng-dpu=2 sheng-diag=1 sheng-diag-export=300' \
+  --variant 'v-native|iOS (12GB) - NativeMetal graphics (test)|darwinboot-mem=12 !log-sys !log-wifi !log-audio log-display=1 log-gpu=1 sheng-gpu-native=1' \
+  --variant 'v-oldtouch|iOS (12GB) - old touch|darwinboot-mem=12 sheng-touch-smooth=0' \
+  --variant 'v-hwtouch|iOS (12GB) - hardware touch bus (test)|darwinboot-mem=12 sheng-touch-geni=1' \
+  --variant 'v-noscale|iOS (12GB) - no picture scaling (test)|darwinboot-mem=12 !fb-logical-w !fb-logical-h' \
   --variant 'v-nobt|iOS - no Bluetooth audio|sheng-bt-audio=0' \
   --variant 'v-nohaptic|iOS - no app vibration|sheng-ios-haptics=0 sheng-product-id=0' \
   --variant 'v-full|iOS + all Apple services (test)|!sheng-lite' \
@@ -121,4 +127,5 @@ say "boot"
 adb reboot bootloader
 # SALAMI_SLOT=b: the ADB recovery is on slot A, SteamOS on slot B; make B the normal power-on slot again. iOS boots from either.
 [ -z "${SALAMI_SLOT:-}" ] || fastboot set_active "$SALAMI_SLOT"
-fastboot boot "$BOOT"
+if [ "${START:-1}" = 1 ]; then fastboot boot "$BOOT"
+else echo "not started; start with: fastboot boot $BOOT"; fi

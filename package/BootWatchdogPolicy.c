@@ -64,16 +64,21 @@ static const char lite_jobs[]=
 // text-fixup0: Core Audio's 24 MHz tick rate (the double 24000000.0, all its tick arithmetic) becomes this phone's 19.2 MHz. With 24 MHz every
 // sound began 20% off and Core Audio dropped buffers for two seconds while its clock filter came round (phone log 2026-12-29).
 // AudioProbe.cpp reads the same argument and then reports real time; text-fixup0=off is the old clock with the old catch-up curve.
+// text-fixup1: Swift's Task.sleep turns its end time into ticks of 24 MHz, so on 19.2 MHz a wait ended late by a quarter of the time since the
+// start: never, for the user (Salami Test 2026-12-30). ns * 3 / 125 becomes ns * 12 / 625 in _swift_dispatchEnqueueWithDeadline. libdispatch has
+// the same constant but asks the kernel for the rate first. text-fixup1=off is the old code; scripts/check-swift-clock-host.py runs the new one.
+// sheng-membw (default 1, CpuFreqProbe.cpp): asks for faster main memory while the phone works, 0 nothing. sheng-prime-core (default 1): threads prefer the X3 when it is idle. block-pool (default 1): BlockPool.h.
 // sheng-product-id (default 1): /product product-id (board.toml), which VirtualAudio needs for the haptics device; 0 removes it.
+// sheng-touch-smooth (default 1): touch read on its interrupt, without outdated movement (TouchPacing.h); 0 = polled every 8 ms, as before.
 // sheng-ios-taps (default 1): iOS's short pulses are the motor's own taps (QcomPmicHapticsActuator.h); 0 streams them, and SpringBoard's come from AppSync.
 // sheng-cpufreq-pfloor-pct=50, -hispeed-pct=100: the reference board's governor (CpuFreqProbe.cpp), with its default 1 s touch boost
 // and frame floor since board.toml no longer shortens them: SpringBoard stalled 0.2 to 0.5 s at a time (phone log 2026-12-28).
 // sheng-rtc=1: the wall time at boot from the PMK8550 counter and the offset saved on Data (SalamiClock.c).
 // sheng-bt-audio=1: the stock Bluetooth audio plug-in (salami-speed-and-bt-audio.patch); without it AirPods pair but stay silent.
 // appsync=1: the AppSync overlay (board.toml payload.runtime appsync), for backboardd's physical brightness control.
-char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-wifi-join=1 sheng-audio=17 sheng-audio-tfa=1 sheng-audio-hal=3 sheng-bt-audio=1 sheng-rtc=1 text-fixup0=dyld_shared_cache_arm64e.38,191c3d8,0000000060e37641,00000000804f7241 sheng-cpufreq-pfloor-pct=50 sheng-cpufreq-hispeed-pct=100 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
+char PE_builtin_boot_args[]="appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4 sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 sheng-wifi-scan=1 sheng-wifi-join=1 sheng-audio=17 sheng-audio-tfa=1 sheng-audio-hal=3 sheng-bt-audio=1 sheng-rtc=1 text-fixup0=dyld_shared_cache_arm64e.38,191c3d8,0000000060e37641,00000000804f7241 text-fixup1=dyld_shared_cache_arm64e.01,181fd84,e9ce97d2e953a3f2e9a5dbf289c4e0f2,294e805208f57ed31509c99a88ffff17 sheng-cpufreq-pfloor-pct=50 sheng-cpufreq-hispeed-pct=100 owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
 // salami-safe=1 (boot menu "without the new features"): these come before the line above (salami-safe-args.patch).
-char PE_safe_boot_args[]="sheng-audio-hal=0 sheng-bt-audio=0 sheng-audio-lag=1440 sheng-haptics=0 sheng-slider=0 sheng-flash=0 sheng-keep-os=0 sheng-icons=1 sheng-shortcuts=0 sheng-ui-haptics=0 sheng-ios-haptics=0 sheng-product-id=0 text-fixup0=off sheng-lskdd=1 sheng-arm64-apps=0 sheng-gallery=0 sheng-render-va=0 sheng-cpufreq-boost-ms=300 sheng-cpufreq-frame-ms=0 sheng-cpufreq-pfloor-pct=0 sheng-cpufreq-hispeed-pct=60";
+char PE_safe_boot_args[]="sheng-audio-hal=0 sheng-bt-audio=0 sheng-audio-lag=1440 sheng-haptics=0 sheng-slider=0 sheng-flash=0 sheng-keep-os=0 sheng-icons=1 sheng-shortcuts=0 sheng-ui-haptics=0 sheng-ios-haptics=0 sheng-product-id=0 text-fixup0=off text-fixup1=off sheng-membw=0 sheng-prime-core=0 block-pool=0 sheng-lskdd=1 sheng-arm64-apps=0 sheng-gallery=0 sheng-render-va=0 sheng-cpufreq-boost-ms=300 sheng-cpufreq-frame-ms=0 sheng-cpufreq-pfloor-pct=0 sheng-cpufreq-hispeed-pct=60";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

@@ -1,0 +1,41 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -323,6 +323,25 @@
+         }
+         return true;
+     }
++    // The same for a half-float frame (RGBA, 8 bytes a pixel), through convertHalfRows' table.
++    static bool scaleHalfCopy(volatile void *dst,uint64_t dstBytes,uint64_t dstStride,uint32_t dw,uint32_t dh,
++                              const void *src,uint64_t srcBytes,uint64_t srcStride,uint32_t sw,uint32_t sh) {
++        const uint8_t *table=halfTable();
++        if(!table || !dst || !src || !dw || !dh || !sw || !sh || dstStride<uint64_t(dw)*4 || srcStride<uint64_t(sw)*8 ||
++           uint64_t(dh-1)*dstStride+uint64_t(dw)*4>dstBytes || uint64_t(sh-1)*srcStride+uint64_t(sw)*8>srcBytes)return false;
++        for(uint32_t y=0;y<dh;++y) {
++            const uint32_t sy=uint32_t((uint64_t(y)*sh+sh/2)/dh);
++            const uint64_t *in=reinterpret_cast<const uint64_t *>(reinterpret_cast<const uint8_t *>(src)+uint64_t(sy<sh?sy:sh-1)*srcStride);
++            volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(reinterpret_cast<volatile uint8_t *>(dst)+uint64_t(y)*dstStride);
++            for(uint32_t x=0;x<dw;++x) {
++                const uint32_t sx=uint32_t((uint64_t(x)*sw+sw/2)/dw);
++                const uint64_t p=in[sx<sw?sx:sw-1];
++                const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
++                out[x]=0xff000000U|((r&0x8000)?0u:uint32_t(table[r])<<16)|((g&0x8000)?0u:uint32_t(table[g])<<8)|((b&0x8000)?0u:uint32_t(table[b]));
++            }
++        }
++        return true;
++    }
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+@@ -739,9 +758,9 @@
+         }
+         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+         if(scaled) {
+-            if(half || !native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
++            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            if(!scaleCopy(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,physW,physH,
++            if(!(half?scaleHalfCopy:scaleCopy)(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,physW,physH,
+                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }

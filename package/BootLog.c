@@ -265,12 +265,16 @@ extern volatile uint64_t native_gpu_idle_spins __attribute__((weak_import));
 extern volatile uint32_t native_adreno_coherent_skips[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern volatile int32_t native_memory_vote[12] __attribute__((weak_import));
+extern volatile int32_t native_prime_core __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_gov[9] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_boosts __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_frame[2] __attribute__((weak_import));
 extern volatile uint32_t native_cpufreq_throttle[9] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_pace[14] __attribute__((weak_import));
+extern volatile uint32_t native_touch_pace[8] __attribute__((weak_import)), native_touch_pace_gap[6] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_fence_phys __attribute__((weak_import));
 extern int (*native_adreno_dram_read32)(uint64_t, uint32_t *) __attribute__((weak_import));
 extern int (*native_adreno_cached_read32)(uint64_t, uint32_t *) __attribute__((weak_import));
@@ -1090,12 +1094,34 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_adreno_pool_stats_uncached[1], native_adreno_pool_stats_uncached[0]);
     at = put(out, at, cap, row, sizeof row);
   }
+  // How even frames and touches come (LegacyDisplayProbe.cpp, TouchProbe.cpp): counts since boot, so two rows give any stretch of time.
+  if (&native_legacy_pace && native_legacy_pace[0]) {
+    char row[300];
+    const volatile uint32_t *p = native_legacy_pace;
+    snprintf(row, sizeof row, "[cpu pace] frames held 1/2/3/4-6/more refreshes: %u/%u/%u/%u/%u | under a finger %u/%u/%u/%u/%u | copies %u failed %u mean %uus longest %uus",
+             p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[10] + p[11] ? p[12] / (p[10] + p[11]) : 0, p[13]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&native_touch_pace && native_touch_pace[0]) {
+    char row[300];
+    const volatile uint32_t *t = native_touch_pace, *g = native_touch_pace_gap;
+    snprintf(row, sizeof row, "[cpu touch] reports %u old ones dropped %u | read mean %uus longest %uus | longest wait %uus | bus %uus drops %u retries %u | ms between <4/<7/<12/<20/<50/more: %u/%u/%u/%u/%u/%u",
+             t[0], t[1], t[5] / t[0], t[4], t[6], t[7], t[2], t[3], g[0], g[1], g[2], g[3], g[4], g[5]);
+    at = put(out, at, cap, row, sizeof row);
+  }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
   if (&native_cpufreq_row && native_cpufreq_row[0]) {
-    char row[200];
+    char row[320];
     snprintf(row, sizeof row, "[clocks] %.118s | gpu perf %u bw %u", native_cpufreq_row, &native_gpu_perf_vote ? native_gpu_perf_vote[0] : 0,
              &native_gpu_perf_vote ? native_gpu_perf_vote[1] : 0);
     at = put(out, at, cap, row, sizeof row);
+    if (&native_memory_vote && (native_memory_vote[0] || (&native_prime_core && native_prime_core))) {
+      const volatile int32_t *m = native_memory_vote;
+      snprintf(row, sizeof row, "[memory vote] state %d step %d votes %d failed %d | units MC0 %u SH0 %u width|domain %#x | MC0 now %d | longest answer %dus | windows low/mid/high %d/%d/%d | fastest core %d",
+               m[0], m[1], m[2], m[3], m[4], m[5], m[11], m[6], m[7], m[8], m[9], m[10],
+               &native_prime_core ? native_prime_core : 0);
+      at = put(out, at, cap, row, sizeof row);
+    }
     if (&native_cpufreq_gov && (native_cpufreq_gov[1] || native_cpufreq_gov[4] || native_cpufreq_gov[7])) {
       snprintf(row, sizeof row, "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw",
                native_cpufreq_gov[0], native_cpufreq_gov[1], native_cpufreq_gov[2], native_cpufreq_gov[3], native_cpufreq_gov[4],

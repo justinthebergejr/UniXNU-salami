@@ -1,0 +1,75 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3cb472b..cc97929 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14385,8 +14385,10 @@ static inline bool nm_v2_prof_enabled(void) {
+     return *mp;
+ }
+ 
++#include "SalamiPosterPace.h"
+ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
++    BOOL _salamiPosterFrame;
+     NMV2Lock _lock;
+     __weak id<MTLDevice> _device;
+     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
+@@ -31362,6 +31364,10 @@ - (void)_waitForActiveEncodersBeforeCommit {
+ }
+ - (void)commit {
+     [self _waitForActiveEncodersBeforeCommit];
++    if (_salamiPosterFrame) {
++        _salamiPosterFrame = NO;
++        salami_poster::wait();
++    }
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -33000,6 +33006,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+         }
+         return nil;
+     }
++    if (salami_poster::enabled() && !_salamiPosterFrame) _salamiPosterFrame = salami_poster::drawsOutput(desc);
+ 
+     NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+diff --git a/objc/NativeAdrenoMetalV2/SalamiPosterPace.h b/objc/NativeAdrenoMetalV2/SalamiPosterPace.h
+new file mode 100644
+index 0000000..f41441e
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/SalamiPosterPace.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++// The wallpaper extensions (MercuryPosterExtension, WeatherPoster...; never PosterBoard, the manager) draw their previews without pause, a dozen of
++// them at once in the lock screen gallery. Each process may finish at most 30 frames a second: a frame is a command buffer that draws into a shared
++// surface of 200,000 pixels or more. The encoding thread sleeps, so every frame still completes (AdrenoMetal patch 0003 does the same).
++// wallpaper-pace=0 on the boot line turns it off.
++#pragma once
++namespace salami_poster {
++static bool enabled() {
++    static const bool on = [] {
++        const char *name = getprogname();
++        return name && strstr(name, "Poster") && strcmp(name, "PosterBoard") && !nm_v2_bootarg_set("wallpaper-pace=0");
++    }();
++    return on;
++}
++static bool isOutput(id<MTLTexture> texture) {return texture && texture.iosurface && texture.width * texture.height >= 200000;}
++static bool drawsOutput(MTLRenderPassDescriptor *pass) {
++    for (NSUInteger i = 0; i < 8; ++i) {
++        MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
++        if (isOutput(a.texture) || isOutput(a.resolveTexture)) return true;
++    }
++    return false;
++}
++// The first frame, and one after a pause, go at once.
++static void wait() {
++    static NMV2Lock lock{};
++    static uint64_t next;
++    uint64_t now = 0, slot = 0;
++    NMV2_LOCK_RAW(lock) {
++        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        slot = next > now ? next : now;
++        next = slot + 33333333ull;
++    }
++    if (slot > now) usleep((useconds_t)((slot - now) / 1000));
++}
++}

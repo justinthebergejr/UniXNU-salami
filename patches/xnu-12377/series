@@ -31,6 +31,7 @@ salami-compressor-va.patch
 salami-arm64-apps.patch
 salami-user-apps.patch
 salami-speed-and-bt-audio.patch
+salami-prefer-core.patch
 salami-safe-args.patch
 salami-union-mount-list.patch
 salami-render-server-va.patch

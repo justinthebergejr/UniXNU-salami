@@ -1,0 +1,32 @@
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -2049,4 +2049,28 @@
+ 	uint64_t idle = 0;
+ 	recount_processor_usage(&p->pr_recount, &usage, &idle);
+ 	return idle;
++}
++
++/*
++ * salami: the scheduler sees four A715/A710 cores and one X3 as one cluster of equal cores and keeps a thread on the core it last ran on,
++ * so the render server's busiest thread stayed on a slower core while the X3 idled. This uses XNU's own per core preference: a thread that
++ * wakes, or uses up its quantum, on another core of the cluster moves to this one if it is idle. Nothing is bound to it.
++ * Returns 0, or -1 when the core is not running in a cluster with others. Caller: package/CpuFreqProbe.cpp, sheng-prime-core.
++ */
++int salami_prefer_core(unsigned int cpu);
++int
++salami_prefer_core(unsigned int cpu)
++{
++	processor_t p = cpu < 64 && cpu < MAX_CPUS ? cpu_to_processor((int)cpu) : PROCESSOR_NULL;
++	if (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE || p->processor_set == PROCESSOR_SET_NULL) {
++		return -1;
++	}
++	processor_set_t pset = p->processor_set;
++	const uint64_t own = 1ULL << cpu, others = pset->cpu_bitmask & ~own;
++	if (!(pset->cpu_bitmask & own) || !others) {
++		return -1;
++	}
++	pset->perfcontrol_cpu_migration_bitmask = others;
++	pset->perfcontrol_cpu_preferred_bitmask = own;
++	return 0;
+ }

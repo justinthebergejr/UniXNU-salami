@@ -1,0 +1,67 @@
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -13,6 +13,7 @@
+ 
+ extern "C" void NBWaitInFlight(uint64_t beforeUs) __attribute__((weak_import));
+ extern "C" void NBTraceSwap(uint64_t offered,uint64_t copied,uint64_t completed,uint32_t sequence,uint32_t result) __attribute__((weak_import));
++extern "C" void NBPaceSwap(uint64_t copyUs,bool copied) __attribute__((weak_import));
+ 
+ namespace gpuscanout {
+ 
+@@ -104,6 +105,7 @@
+         const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
+         const int completed = transport_.call(transport_.context, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, 0);
++        if (NBPaceSwap) NBPaceSwap(copiedUs - offeredUs, r == gpupresent::kOk);
+         if (NBTraceSwap) NBTraceSwap(offeredUs, copiedUs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000, (uint32_t)swap.sequence, (uint32_t)r);
+         if (completed) {++stats_->failures; stats_->error = completed; return false;}
+         if (r == gpupresent::kOk) ++stats_->frames; else ++stats_->failures;
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -357,7 +357,7 @@
+         setenv("TU_DEBUG", bootArgSet("fb-bgra=1") ? "sysmem,nocb" : "nocb", 0);
+         // diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
+         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
+-        if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
++        if (bootArgSet("diag=1") || bootArgSet("sheng-diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
+         else unsetenv("SHENG_DIAG");
+         if (bootArgSet("gpu-trace=1")) setenv("SHENG_GPU_TRACE", "1", 1);
+         else unsetenv("SHENG_GPU_TRACE");
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1035,6 +1035,24 @@
+   (long long)gSurfaceUses.load(),surfaceUseByCommand(),(unsigned long long)vm.phys_footprint>>20,vm.region_count);
+ }
+ extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
++static std::atomic<uint64_t> gCleanCount,gCleanBytes,gCleanUs,gCleanSkips;
++// The copies to the scanout and the cleaning of CPU-drawn surfaces, every ten seconds while the screen changes: counts since the last
++// line. The scanout client's thread calls this once a frame; no trace has to be on.
++extern "C" void NBPaceSwap(uint64_t copyUs,bool copied) {
++ static std::mutex guard;
++ static uint32_t frames,failed,bins[5];static uint64_t total,longest,next,last[4];
++ std::lock_guard<std::mutex> lock(guard);
++ frames++;failed+=!copied;total+=copyUs;longest=std::max(longest,copyUs);
++ bins[copyUs<2000?0:copyUs<4000?1:copyUs<8000?2:copyUs<16667?3:4]++;
++ const uint64_t now=nowUs();
++ if(!next){next=now+10000000;return;}
++ if(now<next)return;
++ const uint64_t clean[4]={gCleanCount.load(),gCleanBytes.load(),gCleanUs.load(),gCleanSkips.load()};
++ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal pace: %u frames, %u failed, copy mean %llu us longest %llu us, under 2/4/8/16.7 ms and longer %u/%u/%u/%u/%u, cleaned %llu surfaces %llu KiB in %llu us, %llu unchanged",
++  frames,failed,(unsigned long long)(total/frames),(unsigned long long)longest,bins[0],bins[1],bins[2],bins[3],bins[4],
++  (unsigned long long)(clean[0]-last[0]),(unsigned long long)((clean[1]-last[1])>>10),(unsigned long long)(clean[2]-last[2]),(unsigned long long)(clean[3]-last[3]));
++ memcpy(last,clean,sizeof last);memset(bins,0,sizeof bins);frames=failed=0;total=longest=0;next=now+10000000;
++}
+ static void watchImportPressure() {
+  static dispatch_once_t once;
+  dispatch_once(&once,^{
+@@ -1368,7 +1386,6 @@
+ // the caches (short dashes over animated cover art, flicker). A surface's seed changes whenever the CPU locked it for writing, so a
+ // surface costs nothing while it does not change. By address to the point of coherency, for every CPU. The seed is read before and kept
+ // after the cleaning, so a commit on another thread cleans again rather than passing this one. surface-clean=0 turns it off.
+-static std::atomic<uint64_t> gCleanCount,gCleanBytes,gCleanUs,gCleanSkips;
+ static bool cleansSurfaces() {
+  static const bool on=getenv("NATIVE_METAL_SURFACE_CLEAN")!=nullptr || (!kSurfaceFlush && !gSkipSurfaceFlush && bootSwitch("surface-clean"));
+  return on;

@@ -1,0 +1,511 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 763df7b..3cb472b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -53860,6 +53860,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++#include "SalamiScanout.h"
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -53899,6 +53900,9 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++#if defined(__arm64e__) && TARGET_OS_IPHONE
++    salami_scanout::start(deviceObj, port);
++#endif
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end
+diff --git a/objc/NativeAdrenoMetalV2/SalamiScanout.h b/objc/NativeAdrenoMetalV2/SalamiScanout.h
+new file mode 100644
+index 0000000..16b9bdf
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/SalamiScanout.h
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 NativeMetal contributors (after AdrenoMetal's GpuScanoutClient.h and GpuScanoutPresenter.h)
++// Frames for a display whose framebuffer is smaller than iOS's screen: this GPU resamples each finished BGRA frame into the firmware's
++// framebuffer. The kernel (GopFramebuffer, fb-gpu=1) offers a frame only while this thread waits for one and copies it on the CPU otherwise,
++// so nothing is waited for until the shader is compiled and the framebuffer is mapped. After the first wait the kernel keeps offering frames for
++// good (closing this connection does not stop it), so the loop never quits over a failure: a failed frame goes back and the CPU copies it.
++// native-gpu-scale=0 leaves it off.
++#pragma once
++#if defined(__arm64e__) && TARGET_OS_IPHONE
++#include "NativeGOPWire.h"
++#include "SalamiScanoutScale.h"
++#include <pthread.h>
++namespace salami_scanout {
++enum : uint32_t {kHandoffOpen = 0x4148, kTunnel = 0x4e544e4c, kProbe = 0xffffffffu, kMethods = 0x7000, kScanoutMemory = 0x5343};
++struct Source {uint32_t mapping; uint64_t address, bytes, used; id<MTLBuffer> buffer;};
++struct State {
++    io_service_t port;
++    io_connect_t conn;
++    uint32_t selector;
++    NGPMode mode;
++    __strong id<MTLDevice> device;
++    __strong id<MTLCommandQueue> queue;
++    __strong id<MTLComputePipelineState> scale;
++    __strong id<MTLBuffer> target;
++    Source sources[4];
++    uint64_t uses;
++};
++static kern_return_t call(State &s, uint32_t method, const void *in, size_t inSize, void *out, size_t outSize) {
++    uint8_t buffer[8 + sizeof(NGPSwap)];
++    if (inSize > sizeof(NGPSwap)) return KERN_INVALID_ARGUMENT;
++    const uint32_t header[2] = {kTunnel, kMethods + method};
++    memcpy(buffer, header, sizeof header);
++    if (inSize) memcpy(buffer + sizeof header, in, inSize);
++    size_t size = outSize;
++    return IOConnectCallStructMethod(s.conn, s.selector, buffer, sizeof header + inSize, outSize ? out : nullptr, outSize ? &size : nullptr);
++}
++static const char *open(State &s) {
++    if (IOServiceOpen(s.port, mach_task_self(), kHandoffOpen, &s.conn) != KERN_SUCCESS || !s.conn) return "connection refused";
++    const uint32_t probe[2] = {kTunnel, kProbe};
++    bool found = false;
++    for (uint32_t i = 0; i < 256 && !found; ++i)
++        if (IOConnectCallStructMethod(s.conn, i, probe, sizeof probe, nullptr, nullptr) == KERN_SUCCESS) {s.selector = i; found = true;}
++    if (!found) return "no selector";
++    if (call(s, NGP_METHOD_MODE, nullptr, 0, &s.mode, sizeof s.mode) != KERN_SUCCESS) return "no hand-off";
++    const NGPMode &m = s.mode;
++    if (m.version != NGP_VERSION || m.format != NGP_BGRX8888 || !m.width || !m.height || m.width > 16384 || m.height > 16384 ||
++        (m.stride & 3) || m.stride < m.width * 4 || m.bytes < m.stride * m.height) return "unknown mode";
++    mach_vm_address_t address = 0;
++    mach_vm_size_t length = 0;
++    if (IOConnectMapMemory64(s.conn, kScanoutMemory, mach_task_self(), &address, &length, 0x101 /* anywhere, uncached */) != KERN_SUCCESS || !address ||
++        (address & (vm_page_size - 1)) || length < m.bytes) return "framebuffer not mapped";
++    s.queue = [s.device newCommandQueue];
++    s.target = [s.device newBufferWithBytesNoCopy:(void *)address length:(m.bytes + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)
++                                          options:MTLResourceStorageModeShared deallocator:nil];
++    if (!s.queue || !s.target) return "framebuffer not importable";
++    NSData *data = nm_v2_wrap_air_bitcode_as_mtlb(kSalamiScanoutScale, sizeof kSalamiScanoutScale, @"scanout_scale", MTLFunctionTypeKernel);
++    dispatch_data_t bytes = data ? dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil;
++    NSError *error = nil;
++    id<MTLLibrary> library = bytes ? [s.device newLibraryWithData:bytes error:&error] : nil;
++    id<MTLFunction> function = [library newFunctionWithName:@"scanout_scale"];
++    s.scale = function ? [s.device newComputePipelineStateWithFunction:function error:&error] : nil;
++    if (!s.scale || s.scale.maxTotalThreadsPerThreadgroup < 128) {
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: shader: %{public}s", error.localizedDescription.UTF8String ?: "none");
++        return "shader refused";
++    }
++    return nullptr;
++}
++// The kernel keeps one mapping (named by reserved) for each of the compositor's surfaces, so each is imported once.
++static id<MTLBuffer> source(State &s, const NGPSwap &f, uint64_t bytes) {
++    unsigned victim = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        Source &e = s.sources[i];
++        if (f.reserved && e.buffer && e.mapping == f.reserved && e.address == f.address && e.bytes == bytes) {e.used = ++s.uses; return e.buffer;}
++        if (e.used < s.sources[victim].used) victim = i;
++    }
++    id<MTLBuffer> buffer = [s.device newBufferWithBytesNoCopy:(void *)f.address length:bytes options:MTLResourceStorageModeShared deallocator:nil];
++    if (buffer && f.reserved) s.sources[victim] = {f.reserved, f.address, bytes, ++s.uses, buffer};
++    return buffer;
++}
++static bool present(State &s, const NGPSwap &f) {
++    const NGPMode &m = s.mode;
++    const uint64_t bytes = (f.bytes + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1);
++    if (f.format != NGP_BGRX8888 || !f.address || (f.address & (vm_page_size - 1)) || f.width < m.width || f.height < m.height ||
++        f.width > 4 * m.width || f.height > 4 * m.height || (f.stride & 3) || f.stride < (uint64_t)f.width * 4 ||
++        f.stride * (f.height - 1) + (uint64_t)f.width * 4 > f.bytes) return false;
++    id<MTLBuffer> from = source(s, f, bytes);
++    id<MTLCommandBuffer> commands = from ? [s.queue commandBuffer] : nil;
++    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
++    if (!encoder) return false;
++    const uint32_t steps[4] = {f.width, f.height, (uint32_t)(((uint64_t)f.width << 16) / m.width), (uint32_t)(((uint64_t)f.height << 16) / m.height)};
++    const uint32_t params[4] = {(uint32_t)m.width, (uint32_t)m.height, (uint32_t)(f.stride / 4), (uint32_t)(m.stride / 4)};
++    [encoder setComputePipelineState:s.scale];
++    [encoder setBuffer:from offset:0 atIndex:0];
++    [encoder setBuffer:s.target offset:0 atIndex:1];
++    [encoder setBytes:steps length:sizeof steps atIndex:2];
++    [encoder setBytes:params length:sizeof params atIndex:3];
++    [encoder dispatchThreadgroups:MTLSizeMake((m.width + 15) / 16, (m.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    [encoder endEncoding];
++    [commands commit];
++    [commands waitUntilCompleted];
++    return commands.status == MTLCommandBufferStatusCompleted;
++}
++static void *serve(void *argument) {
++    State &s = *static_cast<State *>(argument);
++    pthread_setname_np("salami scanout");
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    const char *stopped = nullptr;
++    @autoreleasepool {stopped = open(s);}
++    uint64_t frames = 0, failures = 0, other = 0, total = 0, longest = 0;
++    unsigned streak = 0;
++    if (!stopped)
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: serving %llux%llu", (unsigned long long)s.mode.width, (unsigned long long)s.mode.height);
++    while (!stopped) {
++        @autoreleasepool {
++            const NGPWait wait = {500};
++            NGPSwap swap = {};
++            const kern_return_t waited = call(s, NGP_METHOD_WAIT_SWAP, &wait, sizeof wait, &swap, sizeof swap);
++            if ((uint32_t)waited == 0xe00002d6u /* kIOReturnTimeout */) continue;
++            if (waited != KERN_SUCCESS) {stopped = "wait refused"; break;}
++            const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            const bool plain = swap.format == NGP_BGRX8888;   // a half-float frame is the CPU's, and no failure
++            const bool good = plain && streak < 3 && present(s, swap);
++            const uint64_t us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000;
++            const NGPComplete done = {swap.sequence, good ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
++            (void)call(s, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, 0);   // refused only for a frame already given up
++            if (good) {++frames; streak = 0; total += us; if (us > longest) longest = us;} else if (plain) {++failures; ++streak;} else ++other;
++            if (!plain && other == 1)
++                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: a frame of format %u, left to the CPU", swap.format);
++            if (streak == 3 && plain && !good && failures < 1000)
++                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: three failures in a row after %llu frames, left to the CPU", frames);
++            if (good && (frames == 1 || !(frames % 600)))
++                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: %llu frames, %llu failed, mean %llu us longest %llu us",
++                       frames, failures, total / frames, longest);
++        }
++    }
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling stopped (%{public}s) after %llu frames, %llu failed", stopped, (unsigned long long)frames, (unsigned long long)failures);
++    if (s.conn) IOServiceClose(s.conn);
++    return nullptr;
++}
++static void start(id<MTLDevice> device, io_service_t port) {
++    static dispatch_once_t once;
++    if (strcmp(getprogname(), "backboardd") || nm_v2_bootarg_set("native-gpu-scale=0") || !nm_v2_bootarg_set("fb-gpu=1")) return;
++    dispatch_once(&once, ^{
++        State *state = new State{};
++        state->device = device;
++        state->port = port;
++        IOObjectRetain(port);
++        pthread_attr_t attributes;
++        pthread_attr_init(&attributes);
++        pthread_attr_setstacksize(&attributes, 8u << 20);   // the shader compiler runs on this thread
++        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
++        pthread_t thread;
++        if (pthread_create(&thread, &attributes, serve, state)) os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: GPU scaling: no thread");
++        pthread_attr_destroy(&attributes);
++    });
++}
++}
++#endif
+diff --git a/objc/NativeAdrenoMetalV2/SalamiScanoutScale.h b/objc/NativeAdrenoMetalV2/SalamiScanoutScale.h
+new file mode 100644
+index 0000000..4b9f1bd
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/SalamiScanoutScale.h
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: MIT
++// SalamiScanoutScale.ll through llvm-as.
++#pragma once
++#include <stdint.h>
++static const uint8_t kSalamiScanoutScale[] = {
++222,192,23,11,0,0,0,0,20,0,0,0,32,20,0,0,255,255,255,255,66,67,192,222,53,20,0,0,5,0,0,0,98,12,48,36,74,89,190,166,
++125,251,181,191,11,81,128,76,1,0,0,0,33,12,0,0,180,4,0,0,11,2,33,0,2,0,0,0,35,0,0,0,7,129,35,145,65,200,4,73,
++6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,16,69,2,66,138,35,132,36,23,132,8,33,100,40,112,16,48,150,20,100,132,16,145,
++96,201,66,134,12,17,9,142,56,100,132,72,226,144,17,34,72,82,128,12,25,33,150,2,100,200,8,17,36,57,64,70,136,16,203,1,50,66,132,72,
++50,84,80,84,32,163,184,64,70,114,129,12,25,50,134,15,150,43,50,132,24,25,73,14,50,100,196,88,114,144,33,35,70,144,37,16,29,58,116,200,
++136,142,144,33,68,134,140,4,50,52,0,0,137,32,0,0,16,0,0,0,34,102,4,16,178,66,130,9,17,82,66,130,9,145,113,194,80,72,10,9,
++38,68,198,5,66,66,38,8,24,26,1,152,44,8,38,11,132,57,2,48,24,70,16,136,98,132,200,76,13,4,164,0,205,17,128,194,28,65,48,5,
++0,0,0,0,81,24,0,0,86,0,0,0,27,252,33,248,255,255,255,255,1,48,5,192,15,0,56,0,254,0,144,128,62,32,204,65,30,194,161,29,
++202,161,13,224,225,29,210,193,29,232,161,28,228,1,8,7,118,96,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,7,
++122,120,7,121,104,131,123,72,7,114,160,7,116,0,224,0,24,220,225,29,218,64,28,234,33,29,216,129,30,210,193,29,230,1,32,220,225,29,218,128,
++30,228,33,28,224,1,30,210,193,29,206,161,13,218,33,28,232,1,29,0,122,144,135,122,40,7,128,152,7,122,8,135,113,88,135,54,128,7,121,120,
++7,122,40,135,113,160,135,119,144,135,54,16,135,122,48,7,115,40,7,121,104,131,121,72,7,125,40,7,0,15,128,13,155,16,0,164,0,84,67,56,
++164,131,60,180,129,56,212,131,57,152,67,57,200,67,27,184,195,59,180,65,56,176,67,58,132,195,60,0,27,178,65,0,72,97,8,135,116,144,135,54,
++16,135,122,48,7,115,40,7,121,104,3,119,120,135,54,8,7,118,72,135,112,152,7,96,67,24,16,3,64,10,64,21,4,80,144,6,208,16,14,233,
++32,15,109,32,14,245,96,14,230,80,14,242,208,6,238,240,14,109,16,14,236,144,14,225,48,15,192,134,48,40,8,128,20,128,42,8,160,32,13,160,
++33,28,210,65,30,218,64,28,234,193,28,204,161,28,228,161,13,220,225,29,218,32,28,216,33,29,194,97,30,128,13,132,81,0,164,0,73,24,0,0,
++2,0,0,0,19,140,64,24,136,194,0,0,19,184,112,72,7,121,176,3,58,248,5,123,144,3,60,104,131,112,128,7,120,96,135,114,104,131,118,8,
++135,113,120,135,121,192,7,57,176,3,55,128,3,55,128,131,13,183,81,14,109,0,15,122,96,7,116,160,7,118,64,7,122,96,7,116,208,6,233,16,
++7,122,128,7,122,128,7,109,144,14,120,160,7,120,160,7,120,208,6,233,16,7,118,160,7,113,96,7,122,16,7,118,208,6,233,48,7,114,160,7,
++115,32,7,122,48,7,114,208,6,233,96,7,116,160,7,118,64,7,122,96,7,116,208,6,230,48,7,114,160,7,115,32,7,122,48,7,114,208,6,230,
++96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,16,7,118,160,7,113,96,7,122,16,7,118,208,6,246,32,7,116,160,7,115,32,7,122,48,
++7,114,208,6,246,48,7,114,160,7,115,32,7,122,48,7,114,208,6,246,64,7,120,160,7,118,64,7,122,96,7,116,208,6,246,96,7,116,160,7,
++118,64,7,122,96,7,116,208,6,246,144,7,118,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,114,128,7,122,16,7,114,128,7,122,
++16,7,114,128,7,109,96,15,113,144,7,114,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,32,7,117,96,7,122,32,7,117,96,7,122,32,
++7,117,96,7,109,96,15,117,16,7,114,160,7,117,16,7,114,160,7,117,16,7,114,208,6,246,16,7,112,32,7,116,160,7,113,0,7,114,64,7,
++122,16,7,112,32,7,116,208,6,238,128,7,122,16,7,118,160,7,115,32,7,26,33,76,14,125,225,85,157,151,229,243,151,186,62,167,167,221,175,121,
++152,29,110,167,91,226,122,154,77,126,201,203,243,114,88,62,70,191,156,97,122,218,94,110,150,233,97,246,235,45,86,143,95,206,48,61,109,47,7,201,
++242,178,251,221,44,211,195,108,171,236,53,13,179,195,237,244,116,28,118,191,235,244,233,56,204,46,187,216,108,141,20,38,80,20,3,0,0,0,0,0,
++0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++0,0,0,0,0,0,0,0,0,0,24,98,1,141,1,0,64,0,0,0,32,0,0,0,0,0,208,0,128,196,6,129,194,184,4,0,0,89,32,0,
++10,0,0,0,50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,162,34,32,28,75,216,0,162,18,40,132,114,40,159,2,20,40,136,2,25,1,
++40,3,0,0,177,24,0,0,16,1,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,
++0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,
++116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,
++51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,
++7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,
++44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,
++67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,
++135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,
++40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,
++104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,
++240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,
++122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,
++131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,
++96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,
++97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,
++112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,203,231,14,239,48,15,225,224,14,233,64,15,233,160,15,229,48,195,1,3,115,168,7,119,24,
++135,95,152,135,112,112,135,116,160,135,116,208,135,114,152,129,132,65,57,224,195,56,176,67,61,144,67,57,204,64,196,160,29,202,161,29,224,65,30,222,
++193,28,102,36,99,48,14,225,192,14,236,48,15,233,64,15,229,48,67,33,131,117,24,7,115,72,135,95,160,135,124,128,135,114,152,177,148,1,60,140,
++195,60,148,195,56,208,67,58,188,131,59,204,195,140,197,12,72,33,21,66,97,30,230,33,29,206,193,29,82,129,20,102,76,103,48,14,239,32,15,239,
++224,6,239,80,15,244,48,15,233,64,14,229,224,6,230,32,15,225,208,14,229,48,163,64,131,118,104,7,121,8,135,25,82,26,184,195,59,132,3,59,
++164,67,56,204,131,27,132,3,57,144,131,60,204,3,60,132,195,56,148,195,12,70,13,198,33,28,216,129,29,202,161,28,126,129,30,242,1,30,202,97,
++198,177,6,238,240,14,230,32,15,229,80,14,51,18,54,24,135,112,128,7,122,168,7,121,40,135,121,152,193,180,65,56,176,3,59,188,195,56,252,2,
++61,188,195,58,148,131,59,204,104,220,32,29,218,1,30,216,33,29,198,33,29,232,193,13,228,161,28,204,97,134,242,6,238,240,14,230,0,15,227,192,
++14,225,48,15,243,48,131,129,131,113,8,7,118,96,135,95,160,135,112,144,135,115,40,7,122,152,241,196,65,58,184,3,59,164,131,59,148,195,47,160,
++67,58,204,3,61,188,131,60,228,195,140,75,14,202,129,29,204,225,23,230,161,28,198,129,30,210,225,29,220,225,23,224,65,30,222,1,30,202,65,30,
++232,33,29,202,97,30,102,20,115,112,14,245,144,14,228,48,227,161,131,118,40,135,118,112,131,113,8,135,113,64,135,114,248,5,116,72,7,119,160,135,
++25,89,29,136,3,59,188,195,56,172,131,27,212,131,59,164,131,57,188,131,60,180,67,58,208,67,62,184,1,60,200,195,59,152,67,58,176,67,57,204,
++80,236,96,28,194,129,29,216,225,28,228,33,28,224,1,29,0,0,0,0,121,32,0,0,238,0,0,0,146,30,72,32,67,136,12,25,9,100,100,200,
++201,32,129,140,4,50,70,70,70,19,129,66,160,144,241,196,200,8,57,66,134,140,34,24,112,252,3,0,139,210,88,216,6,109,144,34,33,81,116,69,
++4,51,56,195,83,4,193,86,12,27,55,7,5,0,0,0,83,68,75,32,86,101,114,115,105,111,110,119,99,104,97,114,95,115,105,122,101,102,114,97,
++109,101,45,112,111,105,110,116,101,114,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,
++99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,
++101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,
++120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,97,105,114,46,98,117,102,102,101,114,97,105,114,46,108,111,99,97,
++116,105,111,110,95,105,110,100,101,120,97,105,114,46,114,101,97,100,97,105,114,46,97,100,100,114,101,115,115,95,115,112,97,99,101,97,105,114,46,97,
++114,103,95,116,121,112,101,95,115,105,122,101,97,105,114,46,97,114,103,95,116,121,112,101,95,97,108,105,103,110,95,115,105,122,101,97,105,114,46,97,
++114,103,95,116,121,112,101,95,110,97,109,101,117,105,110,116,97,105,114,46,97,114,103,95,110,97,109,101,115,114,99,97,105,114,46,114,101,97,100,95,
++119,114,105,116,101,100,115,116,97,105,114,46,98,117,102,102,101,114,95,115,105,122,101,117,105,110,116,52,113,112,97,105,114,46,116,104,114,101,97,100,
++95,112,111,115,105,116,105,111,110,95,105,110,95,103,114,105,100,117,105,110,116,50,103,105,100,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,
++111,114,109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,101,110,97,98,108,101,
++65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,49,32,40,109,101,116,97,108,102,101,45,51,
++50,48,50,51,46,57,50,49,46,54,41,77,101,116,97,108,38,110,0,0,0,0,0,0,48,130,64,4,35,8,136,48,130,64,12,35,8,4,49,130,
++64,20,35,8,132,49,130,64,28,35,8,4,50,130,64,36,35,8,0,48,130,64,40,35,8,196,50,195,16,6,129,24,204,48,140,129,64,6,51,12,
++101,48,132,193,12,67,25,16,102,48,195,80,6,133,25,204,48,148,129,97,6,51,12,101,112,156,193,12,67,25,32,104,48,195,80,6,73,26,204,0,
++204,0,173,129,178,172,193,24,48,205,24,56,100,240,144,1,20,73,211,12,208,24,40,203,24,140,1,213,140,129,67,6,15,25,64,145,84,205,32,133,
++129,98,165,193,18,6,99,192,52,97,224,164,193,147,6,208,37,97,51,72,108,160,88,105,176,176,193,24,48,77,24,56,105,240,164,1,116,73,217,12,
++6,25,104,208,38,113,51,20,119,128,7,121,160,7,123,48,195,160,6,118,192,7,51,4,221,12,129,55,67,240,205,48,132,1,26,172,193,12,4,24,
++144,193,26,172,193,137,1,192,113,28,199,113,28,199,113,28,231,6,110,224,6,110,224,6,110,224,6,110,224,6,16,77,208,132,89,152,133,30,176,2,
++29,88,150,69,7,50,18,152,160,140,216,216,236,218,92,218,222,200,234,216,202,92,204,216,194,206,230,70,73,216,160,13,220,224,13,224,32,14,228,96,
++14,232,32,149,176,52,57,151,181,50,57,183,50,182,81,2,62,200,41,44,77,206,101,236,173,13,46,141,173,236,235,13,142,46,237,205,109,110,20,161,
++15,252,32,21,54,54,187,54,151,52,178,50,55,186,81,130,63,200,37,44,77,206,197,174,76,110,46,237,205,109,148,0,20,146,10,75,147,115,97,11,
++115,59,171,11,59,43,251,178,43,147,155,75,123,115,27,37,8,5,0,0,169,24,0,0,87,0,0,0,11,138,112,96,135,116,56,7,119,88,64,140,
++195,59,176,3,57,44,120,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,193,69,14,229,32,15,229,96,14,229,
++32,15,229,224,14,227,80,14,225,32,14,236,80,14,191,240,14,242,240,11,238,80,15,236,192,14,11,140,116,56,7,119,120,7,121,40,135,5,135,59,
++188,131,59,184,67,61,176,3,59,44,56,220,225,29,234,193,29,200,161,28,204,97,1,52,15,229,0,15,225,32,15,225,64,15,229,240,11,243,64,15,
++239,32,15,225,112,14,229,176,160,32,135,114,120,7,120,160,135,5,135,57,212,131,59,140,3,59,148,3,61,44,104,206,97,28,218,128,30,228,33,28,
++220,97,30,210,129,30,210,225,29,220,97,65,51,14,230,112,14,245,16,14,242,64,14,244,16,14,242,112,14,229,64,15,11,24,120,144,135,114,8,7,
++118,96,135,119,24,135,112,160,135,114,32,135,5,199,57,140,67,27,176,67,58,216,67,57,44,176,198,129,29,194,193,29,206,193,13,194,65,30,198,193,
++13,194,129,30,232,33,28,198,1,29,202,129,28,198,33,28,216,129,29,22,28,240,64,15,242,16,14,245,64,15,232,176,128,88,135,113,48,135,116,88,
++240,140,195,59,184,131,61,148,131,60,156,67,57,184,195,56,148,195,56,208,131,60,176,195,130,137,28,202,33,28,198,129,30,210,193,30,194,129,30,210,
++225,29,220,161,13,230,33,31,218,65,28,222,129,29,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,
++67,56,144,195,1,0,0,0,97,40,0,0,23,1,0,0,35,8,134,176,64,0,0,0,8,0,0,0,148,37,80,4,101,48,2,64,84,128,128,4,
++229,63,80,128,4,229,63,136,255,80,128,252,7,21,8,8,8,1,0,0,132,161,18,71,66,179,144,128,70,28,9,15,67,2,34,113,36,68,13,9,
++104,16,138,74,28,9,149,68,2,26,113,36,92,19,9,136,196,145,144,81,36,160,49,12,33,171,134,33,104,153,20,32,82,10,15,137,132,64,95,32,
++4,168,64,4,37,108,128,72,8,64,6,28,137,132,46,70,55,164,65,32,160,96,13,16,9,109,128,40,0,3,69,96,16,4,178,234,32,100,17,136,
++163,27,4,35,64,1,30,128,12,8,113,116,67,33,4,136,178,4,93,124,128,72,8,64,6,108,64,34,161,13,98,116,67,30,4,2,10,246,0,145,
++208,7,136,2,56,80,4,7,65,32,50,40,133,144,69,32,142,110,16,140,0,5,168,0,50,32,196,209,13,133,16,168,55,200,80,69,134,26,50,144,
++48,8,18,8,81,89,6,26,2,136,35,33,21,2,18,208,80,90,6,58,2,136,35,161,21,2,18,208,80,97,144,129,148,0,226,72,136,133,128,4,
++52,148,24,100,32,39,128,56,18,106,33,32,1,13,212,172,130,34,133,21,20,61,172,160,136,105,5,69,4,28,8,34,228,64,144,16,0,10,196,1,
++81,48,11,138,142,58,16,116,220,129,32,33,0,20,156,3,162,224,22,20,25,193,34,74,23,20,69,187,160,200,218,5,69,19,47,40,34,254,64,16,
++17,10,130,132,0,80,16,15,136,2,113,80,116,144,130,160,195,20,4,9,1,160,192,30,16,5,230,160,200,8,22,65,233,160,72,80,7,69,146,58,
++40,34,214,65,17,225,7,130,8,80,16,36,4,128,2,144,64,20,196,131,162,99,20,4,29,165,32,72,8,0,5,37,129,40,168,7,69,70,176,40,
++176,135,85,232,144,161,208,33,67,201,67,6,18,2,65,1,1,113,36,164,68,80,130,99,56,129,5,7,2,0,0,0,163,0,0,0,86,51,92,5,
++111,33,194,32,153,208,128,5,182,65,12,6,50,24,200,240,12,146,29,6,20,213,31,5,183,33,9,24,99,41,193,101,143,1,65,101,43,3,210,92,
++214,85,60,53,253,63,198,50,32,13,102,31,130,36,25,96,64,64,153,98,0,81,253,70,109,60,195,85,11,118,51,92,77,97,150,1,194,240,216,70,
++96,157,0,49,56,13,97,74,2,70,155,96,64,81,253,65,20,88,92,48,217,85,241,208,245,47,88,209,128,21,188,125,21,79,93,255,130,37,13,24,
++45,152,213,240,208,180,57,6,12,213,111,152,136,32,89,86,71,80,127,96,24,137,32,29,198,85,60,53,253,35,150,86,76,127,20,220,214,71,80,191,
++113,27,220,48,253,134,17,13,24,29,153,148,16,213,54,86,76,63,16,5,86,70,76,63,96,216,26,49,253,81,96,114,5,245,3,81,96,131,1,68,
++245,3,134,133,21,79,93,255,143,109,21,79,77,255,130,205,8,151,100,104,197,244,71,129,109,29,193,97,136,1,69,245,71,1,110,134,1,69,245,71,
++129,125,0,5,209,76,17,102,124,4,245,27,182,101,21,15,93,255,143,217,8,87,97,102,196,244,7,134,253,13,212,111,88,94,65,253,81,128,27,100,
++128,240,92,198,33,60,135,169,21,211,31,5,184,61,4,143,61,21,24,253,235,184,13,9,152,100,110,196,244,27,183,49,12,82,36,152,214,240,208,181,
++73,6,12,152,142,155,142,112,209,230,16,64,70,86,76,127,16,5,214,48,12,210,100,56,194,197,24,144,128,5,214,35,92,181,77,6,16,131,164,227,
++230,53,60,53,109,126,4,245,27,184,237,12,87,29,217,139,112,29,214,34,32,141,161,8,10,102,46,194,5,24,205,112,209,145,197,12,215,226,24,85,
++241,208,244,143,24,88,241,212,245,143,88,27,49,253,134,109,116,4,245,3,134,5,6,20,213,15,68,129,253,8,216,97,70,2,86,88,147,128,213,22,
++25,48,92,58,110,148,1,196,16,57,150,53,6,16,213,111,224,134,85,60,116,253,35,230,49,60,146,100,98,195,83,215,166,71,80,127,20,24,99,0,
++81,253,198,109,37,3,164,92,230,35,96,128,45,13,88,29,217,27,49,253,6,110,35,2,116,216,209,128,53,133,85,6,8,3,98,38,130,114,89,85,
++241,208,244,255,24,211,128,213,130,5,13,216,226,216,30,65,253,70,109,50,195,21,216,166,18,96,22,37,68,180,177,17,211,111,212,102,87,80,127,20,
++212,118,87,80,127,20,216,150,24,64,84,127,20,24,84,129,213,191,142,219,92,65,253,65,20,152,19,33,73,58,110,139,1,68,245,27,182,17,6,16,
++213,31,24,118,50,64,10,102,83,197,67,211,191,96,120,5,245,71,193,109,133,1,69,245,71,65,109,57,195,69,11,6,35,92,193,5,16,129,51,96,
++118,86,76,127,20,212,0,0,0,0,0,0,113,32,0,0,3,0,0,0,50,14,16,34,132,0,159,7,0,0,0,0,0,0,0,0,101,12,0,0,
++31,0,0,0,18,3,148,240,0,0,0,0,4,0,0,0,13,0,0,0,6,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,
++88,0,0,0,1,0,0,0,112,0,0,0,0,0,0,0,19,0,0,0,28,0,0,0,47,0,0,0,94,0,0,0,13,0,0,0,0,0,0,0,
++112,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,13,0,0,0,255,255,255,255,
++0,36,0,0,0,0,0,0,93,12,0,0,39,0,0,0,18,3,148,45,1,0,0,0,115,99,97,110,111,117,116,95,115,99,97,108,101,50,51,46,
++49,46,55,97,105,114,54,52,95,118,50,56,45,97,112,112,108,101,45,109,97,99,111,115,120,50,54,46,48,46,48,47,85,115,101,114,115,47,106,117,
++115,116,105,110,47,115,97,108,97,109,105,45,98,117,105,108,100,47,114,101,115,101,97,114,99,104,47,78,97,116,105,118,101,77,101,116,97,108,47,111,
++98,106,99,47,78,97,116,105,118,101,65,100,114,101,110,111,77,101,116,97,108,86,50,47,83,97,108,97,109,105,83,99,97,110,111,117,116,83,99,97,
++108,101,46,108,108,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+diff --git a/objc/NativeAdrenoMetalV2/SalamiScanoutScale.ll b/objc/NativeAdrenoMetalV2/SalamiScanoutScale.ll
+new file mode 100644
+index 0000000..10a43ef
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/SalamiScanoutScale.ll
+@@ -0,0 +1,178 @@
++; SPDX-License-Identifier: MIT
++; Copyright (c) 2026 NativeMetal contributors (AdrenoMetal, shaders/scanout_convert.ll: scanout_scale alone)
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++; Scaled presentation (fb-logical): a BGRX frame larger than the scanout, resampled bilinearly to it, alpha 0xff.
++;   kernel void scanout_scale(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint4 &q [[buffer(2)]],
++;                             constant uint4 &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]])
++; p: scanout width, height, source row pitch in words, destination row pitch in words.
++; q: source width, height, horizontal and vertical step in 16.16 source pixels per scanout pixel. Integer only: packed lerps of
++; red/blue and green with 8-bit weights.
++define void @scanout_scale(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %q, ptr addrspace(2) noundef readonly align 16 dereferenceable(16) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %w = load i32, ptr addrspace(2) %p, align 16
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %ss = load i32, ptr addrspace(2) %pss, align 8
++  %pds = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %ds = load i32, ptr addrspace(2) %pds, align 4
++  %sw = load i32, ptr addrspace(2) %q, align 16
++  %qh = getelementptr inbounds i32, ptr addrspace(2) %q, i64 1
++  %sh = load i32, ptr addrspace(2) %qh, align 4
++  %qkx = getelementptr inbounds i32, ptr addrspace(2) %q, i64 2
++  %kx = load i32, ptr addrspace(2) %qkx, align 8
++  %qky = getelementptr inbounds i32, ptr addrspace(2) %q, i64 3
++  %ky = load i32, ptr addrspace(2) %qky, align 4
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %x, %w
++  %iny = icmp ult i32 %y, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %xa = mul i32 %x, %kx
++  %xh = lshr i32 %kx, 1
++  %xb = add i32 %xa, %xh
++  %xlo = icmp ult i32 %xb, 32768
++  %xb2 = sub i32 %xb, 32768
++  %xs = select i1 %xlo, i32 0, i32 %xb2
++  %x0r = lshr i32 %xs, 16
++  %xf8 = lshr i32 %xs, 8
++  %xf = and i32 %xf8, 255
++  %xnf = sub i32 256, %xf
++  %xm = sub i32 %sw, 1
++  %x0c = icmp ugt i32 %x0r, %xm
++  %x0 = select i1 %x0c, i32 %xm, i32 %x0r
++  %x1r = add i32 %x0, 1
++  %x1c = icmp ugt i32 %x1r, %xm
++  %x1 = select i1 %x1c, i32 %xm, i32 %x1r
++  %ya = mul i32 %y, %ky
++  %yh = lshr i32 %ky, 1
++  %yb = add i32 %ya, %yh
++  %ylo = icmp ult i32 %yb, 32768
++  %yb2 = sub i32 %yb, 32768
++  %ys = select i1 %ylo, i32 0, i32 %yb2
++  %y0r = lshr i32 %ys, 16
++  %yf8 = lshr i32 %ys, 8
++  %yf = and i32 %yf8, 255
++  %ynf = sub i32 256, %yf
++  %ym = sub i32 %sh, 1
++  %y0c = icmp ugt i32 %y0r, %ym
++  %y0 = select i1 %y0c, i32 %ym, i32 %y0r
++  %y1r = add i32 %y0, 1
++  %y1c = icmp ugt i32 %y1r, %ym
++  %y1 = select i1 %y1c, i32 %ym, i32 %y1r
++  %ss64 = zext i32 %ss to i64
++  %y0_64 = zext i32 %y0 to i64
++  %y1_64 = zext i32 %y1 to i64
++  %r0 = mul i64 %y0_64, %ss64
++  %r1 = mul i64 %y1_64, %ss64
++  %p00_c = zext i32 %x0 to i64
++  %p00_i = add i64 %r0, %p00_c
++  %p00_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p00_i
++  %p00 = load i32, ptr addrspace(1) %p00_p, align 4
++  %p01_c = zext i32 %x1 to i64
++  %p01_i = add i64 %r0, %p01_c
++  %p01_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p01_i
++  %p01 = load i32, ptr addrspace(1) %p01_p, align 4
++  %p10_c = zext i32 %x0 to i64
++  %p10_i = add i64 %r1, %p10_c
++  %p10_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p10_i
++  %p10 = load i32, ptr addrspace(1) %p10_p, align 4
++  %p11_c = zext i32 %x1 to i64
++  %p11_i = add i64 %r1, %p11_c
++  %p11_p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %p11_i
++  %p11 = load i32, ptr addrspace(1) %p11_p, align 4
++  %t_arb = and i32 %p00, 16711935
++  %t_brb = and i32 %p01, 16711935
++  %t_ag = and i32 %p00, 65280
++  %t_bg = and i32 %p01, 65280
++  %t_rb1 = mul i32 %t_arb, %xnf
++  %t_rb2 = mul i32 %t_brb, %xf
++  %t_rb3 = add i32 %t_rb1, %t_rb2
++  %t_rb4 = lshr i32 %t_rb3, 8
++  %t_rb = and i32 %t_rb4, 16711935
++  %t_g1 = mul i32 %t_ag, %xnf
++  %t_g2 = mul i32 %t_bg, %xf
++  %t_g3 = add i32 %t_g1, %t_g2
++  %t_g4 = lshr i32 %t_g3, 8
++  %t_g = and i32 %t_g4, 65280
++  %t = or i32 %t_rb, %t_g
++  %u_arb = and i32 %p10, 16711935
++  %u_brb = and i32 %p11, 16711935
++  %u_ag = and i32 %p10, 65280
++  %u_bg = and i32 %p11, 65280
++  %u_rb1 = mul i32 %u_arb, %xnf
++  %u_rb2 = mul i32 %u_brb, %xf
++  %u_rb3 = add i32 %u_rb1, %u_rb2
++  %u_rb4 = lshr i32 %u_rb3, 8
++  %u_rb = and i32 %u_rb4, 16711935
++  %u_g1 = mul i32 %u_ag, %xnf
++  %u_g2 = mul i32 %u_bg, %xf
++  %u_g3 = add i32 %u_g1, %u_g2
++  %u_g4 = lshr i32 %u_g3, 8
++  %u_g = and i32 %u_g4, 65280
++  %u = or i32 %u_rb, %u_g
++  %v_arb = and i32 %t, 16711935
++  %v_brb = and i32 %u, 16711935
++  %v_ag = and i32 %t, 65280
++  %v_bg = and i32 %u, 65280
++  %v_rb1 = mul i32 %v_arb, %ynf
++  %v_rb2 = mul i32 %v_brb, %yf
++  %v_rb3 = add i32 %v_rb1, %v_rb2
++  %v_rb4 = lshr i32 %v_rb3, 8
++  %v_rb = and i32 %v_rb4, 16711935
++  %v_g1 = mul i32 %v_ag, %ynf
++  %v_g2 = mul i32 %v_bg, %yf
++  %v_g3 = add i32 %v_g1, %v_g2
++  %v_g4 = lshr i32 %v_g3, 8
++  %v_g = and i32 %v_g4, 65280
++  %v = or i32 %v_rb, %v_g
++  %px = or i32 %v, -16777216
++  %x64 = zext i32 %x to i64
++  %y64 = zext i32 %y to i64
++  %ds64 = zext i32 %ds to i64
++  %drow = mul i64 %y64, %ds64
++  %di = add i64 %drow, %x64
++  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %di
++  store i32 %px, ptr addrspace(1) %dp, align 4
++  br label %done
++
++done:
++  ret void
++}
++
++attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!air.kernel = !{!26}
++!air.compile_options = !{!17, !18}
++!llvm.ident = !{!19}
++!air.version = !{!20}
++!air.language_version = !{!21}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 0]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!10 = !{}
++!12 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
++!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
++!15 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"p"}
++!16 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
++!17 = !{!"air.compile.denorms_disable"}
++!18 = !{!"air.compile.fast_math_enable"}
++!19 = !{!"Apple metal version 32023.921 (metalfe-32023.921.6)"}
++!20 = !{i32 2, i32 8, i32 0}
++!21 = !{!"Metal", i32 4, i32 0, i32 0}
++!26 = !{ptr @scanout_scale, !10, !27}
++!27 = !{!12, !13, !28, !15, !16}
++!28 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"q"}

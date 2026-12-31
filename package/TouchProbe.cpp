@@ -28,6 +28,7 @@
 #include "GeniI2c.h"
 extern "C" {
 #include "GeniSpi.h"
+#include "TouchPacing.h"
 #include "S3910.h"
 #include "QcomRpmh.h"
 #include "TouchBoard.h"
@@ -504,6 +505,8 @@ int railOn(Session &s) {
     s.rscId = rd32(s.rsc.va, 0);
     const QcomRscLayout layout = qcom_rsc_layout(s.rscId);
     const uint32_t tcs = TB_RSC_TCS + layout.tcs_stride * TB_RSC_TOUCH_TCS;
+    AppsSmmuLock owner;   // the slider, microphone and memory votes use TCS 2 too
+    if (!owner.ready()) return -16;
     if (!rd32(s.rsc.va, tcs + layout.status) || rd32(s.rsc.va, tcs + layout.control) || rd32(s.rsc.va, tcs + layout.cmd_enable))
         return -16;   // in use: never take another owner's TCS
     const uint32_t addresses[3] = {vdd.address + TB_VRM_VOLTAGE, vdd.address + TB_VRM_MODE, vdd.address + TB_VRM_ENABLE};
@@ -601,8 +604,17 @@ void i2cLine(uintptr_t pin, bool high) {
 bool i2cLevel(uintptr_t pin) {return rd32(pin, 4) & 1;}
 // The half-period's delay: 3 us brought the S3908 up (about 50 kHz with the register writes); a 64-byte report then took about 10 ms of
 // a busy CPU, and at the controller's 190 reports a second the touch thread held a whole core while a finger was down (diag 2026-12-04).
-// Reports are read at 1 us (sheng-touch-us sets it, 1..10); any transfer that fails at the short delay goes back to 3 us for good.
+// Reports are read at 1 us (sheng-touch-us sets it, 1..10); a transfer that fails at the short delay goes back to 3 us (TouchPacing.h).
 unsigned gI2cUs = 3;
+bool gSmooth;              // sheng-touch-smooth (default 1): TouchPacing.h; 0 = 8 ms polls, whole 64-byte reads, every report, 3 us for good
+touch_clock gClock;
+unsigned gReportLength;    // the last touch report's payload length
+extern "C" {
+// Since boot: reports read, movements dropped for a newer one, clock drops, clock retries, longest and total read time (us), longest wait
+// from the interrupt to the read (us), bus half-period now (us). native_touch_pace_gap: time between delivered frames while a finger
+// is down, <4, <7, <12, <20, <50, longer (ms).
+volatile uint32_t native_touch_pace[8], native_touch_pace_gap[6];
+}
 void i2cDelay() {ioDelayUs(nullptr, gI2cUs);}
 bool i2cClockHigh(uintptr_t scl) {
     i2cLine(scl, true);
@@ -742,7 +754,8 @@ int i2cRead(Session &s, uint8_t *buf, size_t len) {
     for (size_t i = 0; !rc && i < len; ++i) if (!i2cReceive(sda, scl, buf + i, i + 1 < len)) rc = -5;
     i2cStop(sda, scl);
     i2cRing(s, true, buf, len, rc);
-    if (rc && gI2cUs < 3) gI2cUs = 3;   // too fast for this bus: back to the slow clock for good
+    if (rc && gSmooth) {touch_clock_failed(&gClock, touchMs()); gI2cUs = gClock.us;}
+    else if (rc && gI2cUs < 3) gI2cUs = 3;   // too fast for this bus: back to the slow clock for good
     return rc;
 }
 int i2cWrite(Session &s, const uint8_t *buf, size_t len) {
@@ -767,14 +780,16 @@ uint16_t tcmLe16(const uint8_t *p) {return static_cast<uint16_t>(p[0] | p[1] << 
 int tcmMessage(Session &s) {
     uint8_t chunk[64];
     gTcm.code = 0; gTcm.length = 0;
-    int rc = i2cRead(s, chunk, sizeof chunk);
+    const unsigned asked = gSmooth ? touch_read_size(gReportLength) : sizeof chunk;
+    int rc = i2cRead(s, chunk, asked);
     if (rc) return rc;
     if (chunk[0] != 0xa5) return 0;
     gTcm.code = chunk[1];
     const unsigned length = tcmLe16(chunk + 2);
     if (length > kTcmPayload) {s.tc.stage = "length"; s.tc.detail = length; return -90;}
     gTcm.length = static_cast<uint16_t>(length);
-    unsigned have = length < sizeof chunk - 4 ? length : sizeof chunk - 4;
+    if (gTcm.code == 0x11) gReportLength = length;
+    unsigned have = length < asked - 4 ? length : asked - 4;
     memcpy(gTcm.payload, chunk + 4, have);
     while (have < length) {
         uint8_t body[64];
@@ -882,6 +897,7 @@ int pollS3908(Session &s, struct s3910_frame &frame) {
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 static volatile uint32_t gTouchIrqEvents;
+static volatile uint64_t gTouchIrqAt;
 static volatile uint32_t *gTouchPin;
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {gTouchSinkContext = context; __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);}
@@ -892,6 +908,7 @@ static void touchIrq(void *) {
     if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
     gTouchPin[0xc / 4] = 0;
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+    gTouchIrqAt = mach_absolute_time();
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
@@ -933,6 +950,26 @@ static void s3908Rows(const Session &s) {
     }
 }
 
+static uint32_t touchUsSince(uint64_t from) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+    return static_cast<uint32_t>(ns / 1000);
+}
+static void paceAdd(unsigned i, uint32_t n) {native_touch_pace[i] = native_touch_pace[i] + n;}
+static void paceMax(unsigned i, uint32_t n) {if (n > native_touch_pace[i]) native_touch_pace[i] = n;}
+// One frame to the HID layer, with the time since the last one while a finger stays down.
+static void deliver(const struct s3910_frame &frame) {
+    static uint64_t last;
+    const bool was = native_touch_count != 0;
+    publish(frame);
+    if (was && native_touch_count && last) {
+        const uint32_t us = touchUsSince(last);
+        const unsigned at = us < 4000 ? 0 : us < 7000 ? 1 : us < 12000 ? 2 : us < 20000 ? 3 : us < 50000 ? 4 : 5;
+        native_touch_pace_gap[at] = native_touch_pace_gap[at] + 1;
+    }
+    last = mach_absolute_time();
+}
+
 static void s3908Loop(Session &s, unsigned stage) {
     if (stage < 3) return;
     if (!powerUp(s)) {s3908Rows(s); return;}
@@ -957,38 +994,60 @@ static void s3908Loop(Session &s, unsigned stage) {
         PE_parse_boot_argn("sheng-touch-us", &us, sizeof us);
         gI2cUs = us >= 1 && us <= 10 ? us : 1;
     }
+    unsigned smooth = 1;
+    PE_parse_boot_argn("sheng-touch-smooth", &smooth, sizeof smooth);
+    touch_clock_init(&gClock, gI2cUs);
+    gClock.since = touchMs();
+    gSmooth = smooth != 0;
+    touch_queue queue = {};
+    uint32_t fingers = 0;   // the fingers iOS knows of
     uint32_t seen = gTouchIrqEvents, lastReport = touchMs();
     bool down = false;
     unsigned rowTick = 0, failures = 0;
     for (;;) {
         native_touch_loop_step = 1;
-        if (irqArmed && !down) {
-            assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, 100, kMillisecondScale);
+        if (irqArmed && (!down || gSmooth)) {   // with a finger down the interrupt starts the read at once; 8 ms is only the safety net
+            if (gSmooth && !down) {touch_clock_idle(&gClock, touchMs()); if (!s.useGeni) gI2cUs = gClock.us;}
+            assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, down ? 8 : 100, kMillisecondScale);
             if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
             else thread_block(THREAD_CONTINUE_NULL);
+            if (gTouchIrqEvents != seen) paceMax(6, touchUsSince(gTouchIrqAt));
         } else {
             IOSleep(8);
         }
         seen = gTouchIrqEvents;
+        native_touch_pace[2] = gClock.drops; native_touch_pace[3] = gClock.retries; native_touch_pace[7] = gI2cUs;
         for (unsigned n = 0; n < 32 && !(rd32(s.tlmmIrq.va, 4) & 1); ++n) {   // ATTN low: a message is queued
             native_touch_loop_step = 2;
             struct s3910_frame frame;
+            const uint64_t began = mach_absolute_time();
             const int rc = pollS3908(s, frame);
             native_touch_s3910[0] = native_touch_s3910[0] + 1;
             if (rc == 1) {
                 native_touch_loop_step = 3;
+                const uint32_t took = touchUsSince(began);
+                paceAdd(0, 1); paceMax(4, took); paceAdd(5, took);
                 native_touch_s3910[1] = native_touch_s3910[1] + 1;
                 native_touch_frames = native_touch_frames + 1;
                 native_touch_valid = native_touch_valid + 1;
-                publish(frame);
+                if (gSmooth) {
+                    struct s3910_frame ready[2];
+                    const bool more = n + 1 < 32 && !(rd32(s.tlmmIrq.va, 4) & 1);
+                    const unsigned count = touch_queue_add(&queue, &frame, more, fingers, ready);
+                    for (unsigned k = 0; k < count; ++k) {deliver(ready[k]); fingers = touch_fingers(&ready[k]);}
+                    native_touch_pace[1] = queue.dropped;
+                } else {
+                    deliver(frame);
+                }
                 down = native_touch_count != 0;
                 failures = 0;
                 lastReport = touchMs();
                 continue;
             }
+            {struct s3910_frame ready; if (touch_queue_flush(&queue, &ready)) {deliver(ready); fingers = touch_fingers(&ready);}}
             if (rc == 0) {native_touch_s3910[2] = native_touch_s3910[2] + 1; continue;}
             native_touch_s3910[5] = static_cast<uint32_t>(rc);
-            if (down) {releaseAll(); down = false;}
+            if (down) {releaseAll(); down = false; fingers = 0;}
             if (s.useGeni && (s.geniRc || rc == -104)) {
                 if (!s.geniRc) s.geniRc = rc;
                 touchGeniFallback(s);
@@ -1002,8 +1061,9 @@ static void s3908Loop(Session &s, unsigned stage) {
             IOSleep(20);
             break;
         }
+        {struct s3910_frame ready; if (touch_queue_flush(&queue, &ready)) {deliver(ready); fingers = touch_fingers(&ready);}}
         // martini: the controller can go quiet with a contact still listed; lift it after 150 ms without a report.
-        if (down && touchMs() - lastReport > 150) {releaseAll(); down = false;}
+        if (down && touchMs() - lastReport > 150) {releaseAll(); down = false; fingers = 0;}
         if (failures >= 20) {fail(11, static_cast<int>(native_touch_s3910[5])); break;}
         if ((++rowTick & 63) == 0) s3908Rows(s);
     }

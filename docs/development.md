@@ -24,11 +24,11 @@ iOS draws 1320x2868 (440x956 points, the 16 Pro Max's screen) and the GPU scales
   `PE_builtin_boot_args` (`package/BootWatchdogPolicy.c`): `appsync=1 sheng-backlight=2 sheng-gpu-dcvs-min=4
   sheng-gpu-dcvs-boost-ms=1000 sheng-aks-sls=3 ...`. An argument on the boot line wins, so `name=0` there turns one off.
 - **Boot menu switches.** `tools/deploy.sh` runs `tools/salami-menu.py`, which adds diagnostic entries for the same image.
-  *iOS* has everything on; *iOS (8GB)* and *iOS (12GB)* are the same with less memory; *old screen size* is `fb-logical-h=2946`; *no Bluetooth audio* is
+  *iOS* has everything on; *iOS (8GB)* and *iOS (12GB)* are the same with less memory; *old speed* turns off the three speed changes of 2026-12-30 (`sheng-membw=0 sheng-prime-core=0 block-pool=0`), to compare with *iOS (12GB)*; *NativeMetal graphics* is `sheng-gpu-native=1` (below); *old touch* is `sheng-touch-smooth=0`; *hardware touch bus* is `sheng-touch-geni=1` (QUP1 SE4 FIFO I²C with GPIO fallback); *no picture scaling* drops `fb-logical-w` and `fb-logical-h`; *record performance* is the capture under [Logs](#logs); *no Bluetooth audio* is
   `sheng-bt-audio=0`; *no app vibration* is `sheng-ios-haptics=0 sheng-product-id=0`; *all Apple services* drops `sheng-lite=1`, so no background service is turned off; *no iPhone sound* is `sheng-audio-hal=0`; *without the new
   features* turns the sound, vibration, slider, flashlight, shutdown fix, icon fix, picture fixes, Bluetooth audio and extra memory off; *old video and sound path* turns
   off the picture fixes and Core Audio's 19.2 MHz clock. Without an entry, for the boot line:
-  `sheng-icon-reset=1` (clear the icon cache once), `sheng-icons=2` (icons drawn in software), `sheng-touch-geni=1` (QUP1 SE4 FIFO I²C with GPIO fallback), `sheng-salami-pmic=1` (PMIC probe), `sheng-audio-tfa=0`, `sheng-store=1`.
+  `sheng-icon-reset=1` (clear the icon cache once), `sheng-icons=2` (icons drawn in software), `fb-logical-h=2946` (the old screen size), `sheng-salami-pmic=1` (PMIC probe), `sheng-audio-tfa=0`, `sheng-store=1`.
 - **AppSync** (UniXNU `scripts/appsync`) is on for its `BacklightMode.m`: with `vmm-present`, CoreBrightness otherwise selects
   VMBLControl and drops every brightness request. It is pinned to the iPadOS binaries; `UNIXNU_APPSYNC_LEARN=1`
   (`unixnu-patches/0005`, set by `tools/build-local.sh`) takes the iPhone17,2 ones of the same build and prints their hashes.
@@ -42,7 +42,7 @@ iOS draws 1320x2868 (440x956 points, the 16 Pro Max's screen) and the GPU scales
 
 - **Hardware switches** (built in; `name=0` on the boot line turns one off): `sheng-adsp=2` battery and charging, `sheng-backlight=2` brightness,
   `sheng-audio-hal=3` iOS sound, `sheng-flash` flashlight (holding both volume buttons for 0.6 s also lights it), `sheng-haptics` vibration, `sheng-ios-haptics` the motor declared to apps,
-  `sheng-ios-taps` short vibrations as motor taps, `sheng-product-id` the iPhone's product ID (VirtualAudio needs it), `text-fixup0` Core Audio's clock (`text-fixup0=off`), `surface-use-command` video frames let go per command, `sheng-render-va` the extended address space for backboardd, `sheng-slider` alert slider (`sheng-slider=2` is OnePlus's order), `sheng-rtc=1` clock.
+  `sheng-ios-taps` short vibrations as motor taps, `sheng-touch-smooth` touch read on its interrupt without outdated movement (`package/TouchPacing.h`), `sheng-product-id` the iPhone's product ID (VirtualAudio needs it), `sheng-membw` main memory speed from the CPU load (`package/MemoryVote.h`), `sheng-prime-core` the scheduler prefers the X3 core (`patches/xnu-12377/salami-prefer-core.patch`), `block-pool` the driver's reuse of freed memory (`block-pool=0`), `text-fixup0` Core Audio's clock and `text-fixup1` Swift's waits (`text-fixup0=off`, `text-fixup1=off`), `surface-use-command` video frames let go per command, `sheng-render-va` the extended address space for backboardd, `sheng-slider` alert slider (`sheng-slider=2` is OnePlus's order), `sheng-rtc=1` clock.
 
 ## Hardware
 
@@ -98,13 +98,23 @@ idevicesyslog >> out/salami/logs/syslog.txt      # start it before the phone boo
 idevicecrashreport -e out/salami/logs/crashes
 ```
 
-**CPU and latency capture**: put `sheng-diag=1 sheng-diag-export=300` on the boot line, keep the phone up at least 7 minutes after
+**Speed, in every start**: the kernel log has two rows that count since the start, so the difference between two of them gives any stretch of time.
+`[cpu pace]` says how many 60 Hz refreshes each frame stayed (1 is on time), for all frames and for those under a finger, and how long the copies to the
+screen took. `[cpu touch]` has the touch reports, the outdated ones dropped, read times, bus speed and spacing. The iOS log has a
+`NativeAdrenoMetal pace` line every ten seconds. All of them time a frame when it goes to the display; none can see the panel itself.
+*Smoothness > Run all* in Salami Test scrolls nine test pages by itself and times one under a finger; its report has the times to match.
+
+**Speed rows**: `[memory vote]` shows the memory step now, votes sent and failed, the units the phone's own database gives, and the 16 ms windows at each step;
+its last field is 1 when CPU 7 is preferred. `[dpu]` rows (`sheng-dpu=2`, in *record performance*) are the display hardware's registers, read once, a minute after start.
+
+**CPU and latency capture**: pick *record performance* in the boot menu (`sheng-diag=1 sheng-diag-export=300`), keep the phone up at least 7 minutes after
 the lock screen, then also pull the export region and unpack it with `read-sheng-log.py`'s `unpack_export`:
 
 ```sh
 adb exec-out "dd if=/dev/block/sda15 bs=4096 skip=8314880 count=65536 2>/dev/null" > out/salami/logs/export.bin
 ```
 
+`python3 scripts/sheng-latency-report.py --check DIR` says whether the capture is complete; `--frames-only DIR` gives the frame and touch times.
 It holds per-process CPU time (`kernel.ptime.bin`), CPU occupancy, main-thread samples and the GPU and swap rings.
 
 **App probe.** The [CoreFP Darwin probe](../tools/corefp-darwin/README.md) builds an iOS test app from a local Apple Music ARM64 split APK.
@@ -137,3 +147,37 @@ afterwards. It writes the backup GPT, then the primary, and reads both back. It 
 - The S3908 command order and report layout follow hangkiki/hackios-xnu-kernel `martini_synaptics.c` (OnePlus 9RT, APSL 2.0).
 - The touch wiring is from degdag/tcmkbd, and the alert slider's register use from OnePlus's kernel source: hardware facts only, no GPL code copied.
 - The AppSync add-ons in `unixnu-patches/` (`Flashlight.m`, `Haptics.m`, `BacklightMode.m`) are GPL-3.0-or-later, like UniXNU's AppSync.
+
+## NativeMetal (experiment)
+
+UniXNU replaced AdrenoMetal with [NativeMetal](https://github.com/UniXNU/NativeMetal), which has no Vulkan layer. It can sit beside AdrenoMetal in one image and only loads
+from its own boot menu entry (`sheng-gpu-native=1`). State on 2026-12-30: 2ff51c4 builds for iOS 27 with the Mesa revision we pin; on the phone it starts to the Home Screen and runs the
+test app's *Run all*. Video, icons and third-party apps are not checked.
+
+- It speaks the ABI of our pinned Adreno740 driver (version 2) and falls back to plain submission when the newer methods 19 to 21 are missing (read in its source).
+- First start on the phone (2026-12-30): it loads and iOS runs, but the screen stays black (no Apple logo). The first frame never completes (`IOMobileFramebufferSwapWait
+  took 5.00 seconds`), then `current 1, swapped 0` about 60 times a second. Cause: NativeMetal ignores `fb-bgra=1`, so
+  QuartzCore picks a half-float screen, which the kernel's scaled copy refused. `drivers/patches/NativeMetal/0001` takes over AdrenoMetal's screen format code, and
+  `GopFramebuffer/0003` scales half-float frames too. With both, the second start draws: no failed screen update,
+  no crash report in the first minutes. The refused format itself was never logged, and which of the two fixes did it was not separated. The entry now has `log-display=1`, so a refused frame's format is in the kernel log.
+- Seen in its log: `MTLBinaryArchive is unsupported` (once in each of four processes) and cubic filtering replaced by nearest pixel in iconservicesagent, so icons may look rougher.
+- `Failed to create an IOGPUDevice... 0xE00002C7` in backboardd is expected: the kernel serves only the plugin's own connection type.
+- Scaling: NativeMetal has none of its own, so at first the kernel shrank 1320x2868 to the 1080x2412 framebuffer on the CPU (nearest pixel). `drivers/patches/NativeMetal/0002` does
+  it on the GPU, smoothly (bilinear), with AdrenoMetal's shader: a thread in backboardd takes each finished frame from the kernel and draws it into the framebuffer. If the
+  shader or the framebuffer mapping fails, it never starts and the CPU path stays; a failed or half-float frame goes back to the CPU. Host test:
+  `scripts/check-gpu-scale-host.py`, every pixel. On the phone (2026-12-30, one *Run all*): 5,400 frames, none failed, 2.0 ms a frame on average, 38 ms for the slowest. `native-gpu-scale=0` turns it off;
+  that comparison was not run (it already felt better than the CPU version). The iOS log says `GPU scaling: serving 1080x2412`, then frame counts and times every 600 frames.
+- Other SM8550 ports with NativeMetal (read in their sources, not measured here): Xiaomi 13 (fuxi), Xiaomi 13 Pro (nuwa) and Xiaomi Pad 6S Pro (sheng) copy no frame. The display
+  hardware reads the 8-bit frame where NativeMetal drew it (`dpu-scanout=2 dpu-ubwc=2 dpu-vblank=1`), scales it if needed (QSEED4) and times 120 Hz. They too avoid half-float
+  screens, which that path cannot read. It needs the newer GopFramebuffer with a panel backend (QcomDsiDcsDisplay) and this phone's own display registers; the
+  Xiaomi panel values must not be copied. That is the step after GPU scaling.
+- Freeze (2026-12-30): *Add New* on the lock screen (the wallpaper gallery) stopped the whole phone twice on *NativeMetal graphics*, each time within about 2 seconds of the
+  KaleidoscopePoster, WeatherPoster and RhizomePoster processes starting. With AdrenoMetal on the same image it opened (one try). The kernel log has no panic, GPU hang, GPU fault or failed
+  preemption; the cause is not known. Limiting each poster process to 30 frames a second (`drivers/patches/NativeMetal/0003`, `wallpaper-pace=0`: off) did not help.
+  Now the poster extensions load AdrenoMetal and everything else NativeMetal (`unixnu-patches/Adreno740/0001`; `native-posters=1` gives them NativeMetal too). On the phone the gallery then opened
+  and stayed open (one try), but its previews loaded slowly or not at all; not looked into.
+- It refuses two private formats: 503 (640x640 surfaces in backboardd) and 543 (1078x1438 in videocodecd). What they show on screen is not checked.
+- Of the fixes in `unixnu-patches/AdrenoMetal/`, the screen format (parts of 0001, 0004, 0005), scaling (0002) and wallpaper limit (0003) are in it. Icons, wallpapers, video, landscape apps and flicker have to be checked again.
+
+Build: apply `drivers/patches/NativeMetal/*.patch` to the NativeMetal checkout, then UniXNU's `scripts/build-native-metal-plugin.py --target ios27 --no-seed-cache` with `--mesa-src` and `--mesa-arm64e` from a finished build tree. Copy the bundle to
+`~/salami-build/nativemetal/` (or set `SALAMI_NATIVE_METAL`), and the next build packs it. Without it the image has only AdrenoMetal.

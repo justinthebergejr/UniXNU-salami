@@ -1,0 +1,28 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -110,6 +110,8 @@
+ // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
+ extern "C" bool native_legacy_set_refresh_properties(void *display);
+ extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
++// Every swap event as note() counts them, and 9 = the GPU copy of a frame ended, 10 = it failed: the board keeps the pace statistics.
++extern "C" void native_legacy_pace_observed(unsigned event) __attribute__((weak_import));
+ extern "C" uint64_t mach_continuous_time(void);
+ extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
+ // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
+@@ -205,6 +207,7 @@
+     unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
+     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
+     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
++        if(&native_legacy_pace_observed)native_legacy_pace_observed(event);
+         if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
+             OSObject *surface=nullptr;
+             if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+@@ -807,6 +810,7 @@
+     void finishGpuSwap(int status) {
+         const OriginalLegacySwapRequest *request=gpuRequest;
+         if(!request)return;
++        if(&native_legacy_pace_observed)native_legacy_pace_observed(status==0?9:10);
+         gpuRequest=nullptr;
+         if(gpuRetired) {
+             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame

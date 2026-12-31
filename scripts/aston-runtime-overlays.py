@@ -16,6 +16,8 @@ Writes OUT/ifnamer/Info.plist and OUT/report.json ({"directories": {addon prefix
 """
 import argparse
 import json
+import os
+import shutil
 import plistlib
 from pathlib import Path
 
@@ -41,7 +43,15 @@ def main():
     target.write_bytes(plistlib.dumps(info, fmt=fmt, sort_keys=False))
     if plistlib.loads(target.read_bytes()) != info:
         raise SystemExit('rewritten Info.plist does not read back')
-    (args.out / 'report.json').write_text(json.dumps({'directories': {'ifnamer': 'ifnamer'}}, indent=1) + '\n')
+    directories = {'ifnamer': 'ifnamer'}
+    # The NativeMetal test driver (docs/development.md), if it was built: a second bundle beside NativeAdrenoMetal.bundle that only loads with
+    # sheng-gpu-native=1. build-boot-runtime.py trusts the signature of every program in the addon.
+    native = Path(os.environ.get('SALAMI_NATIVE_METAL') or Path.home() / 'salami-build/nativemetal/NativeAdrenoMetal.bundle')
+    if (native / 'NativeAdrenoMetal').is_file():
+        shutil.copytree(native, args.out / 'nativemetal')
+        directories['addons/NativeAdrenoMetalV2.bundle'] = 'nativemetal'
+        print(f'NativeMetal test driver from {native}')
+    (args.out / 'report.json').write_text(json.dumps({'directories': directories}, indent=1) + '\n')
     print(f'InterfaceNamer timeouts {before} -> {TIMEOUTS} ({"binary" if fmt == plistlib.FMT_BINARY else "XML"} plist)')
 
 

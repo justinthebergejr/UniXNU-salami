@@ -22,6 +22,7 @@ done
 for d in "$DEV"/drivers/patches/*/; do
   [ -d "$d" ] || continue
   dir="$DEV/drivers/$(basename "$d")"
+  [ -d "$dir" ] || { echo "skip  $(basename "$d") (no checkout here)"; continue; }
   for p in "$d"*.patch; do
     if git -C "$dir" apply --reverse --check "$p" 2>/dev/null; then echo "have  $(basename "$d")/$(basename "$p")"
     else git -C "$dir" apply "$p"; echo "apply $(basename "$d")/$(basename "$p")"; fi

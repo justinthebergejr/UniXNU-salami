@@ -1,0 +1,50 @@
+diff --git a/NativeAdrenoAccelerator.cpp b/NativeAdrenoAccelerator.cpp
+index efe695e..19c3df7 100644
+--- a/NativeAdrenoAccelerator.cpp
++++ b/NativeAdrenoAccelerator.cpp
+@@ -12,6 +12,7 @@
+ extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);
+ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+ extern "C" void native_adreno_note_property_read(const char *);
++extern "C" void proc_selfname(char *,int);
+ 
+ class AGXAccelerator : public NATIVE_ACCELERATOR_BASE {
+     OSDeclareDefaultStructors(AGXAccelerator)
+@@ -31,20 +32,34 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask,void *securityID,UInt32
+     PE_parse_boot_argn("gpu-metal-opens",&limit,sizeof(limit));
+     return native_adreno_new_user_client(this,owningTask,securityID,type,properties,handler,limit);
+ }
++/* The wallpaper extensions (KaleidoscopePoster, WeatherPoster, MercuryPosterExtension...; never PosterBoard, their manager) load the plugin that the
++ * board names in MetalPluginNamePosters, when it does. */
++static const char *pluginKey(const char *key)
++{
++    if(!key || strcmp(key,"MetalPluginName"))return key;
++    char name[33]={};proc_selfname(name,sizeof name);
++    return strnstr(name,"Poster",sizeof name) && strcmp(name,"PosterBoard")?"MetalPluginNamePosters":key;
++}
++static OSObject *copyFor(const IORegistryEntry *entry,const char *key)
++{
++    const char *mine=pluginKey(key);
++    if(mine!=key)if(OSObject *value=entry->IORegistryEntry::copyProperty(mine))return value;
++    return entry->IORegistryEntry::copyProperty(key);
++}
+ OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
+ {
+     native_adreno_note_property_read(key?key->getCStringNoCopy():nullptr);
+-    return IORegistryEntry::copyProperty(key);
++    return key?copyFor(this,key->getCStringNoCopy()):nullptr;
+ }
+ OSObject *AGXAccelerator::copyProperty(const OSString *key) const
+ {
+     native_adreno_note_property_read(key?key->getCStringNoCopy():nullptr);
+-    return IORegistryEntry::copyProperty(key);
++    return key?copyFor(this,key->getCStringNoCopy()):nullptr;
+ }
+ OSObject *AGXAccelerator::copyProperty(const char *key) const
+ {
+     native_adreno_note_property_read(key);
+-    return IORegistryEntry::copyProperty(key);
++    return key?copyFor(this,key):nullptr;
+ }
+ extern "C" IOService *native_adreno_accelerator_allocate(void) {return new AGXAccelerator;}
+ extern "C" unsigned native_adreno_accelerator_instance_size(void) {return sizeof(AGXAccelerator);}
