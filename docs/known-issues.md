@@ -21,6 +21,14 @@ iOS listed a microphone that only gave silence, for three reasons: the setup use
 - **Confirmed by ear** (2026-12-29): a 5 s recording in the test app plays back clearly. The first recording takes about half a second to start.
 - **Not done:** the second microphone (AMIC4), noise reduction, calls.
 
+### 33. Heat
+
+The phone gets hot in ordinary use (2026-12-31; no temperature was measured). iOS has no temperature to act on: `thermalmonitord` finds no sensors ("no HID services"), and the
+battery's temperature reads 2, which is not a real value. The processor's own limits still act: in one 2-minute start on 2026-12-30 the middle cores were held back in 2319 of
+6518 busy intervals, down to 499 MHz (the log does not say whether for heat or current). What adds heat, from the source: the GPU never goes below level 4 of its
+speed table, the L3 cache stays at its highest speed and the cores have no deep idle. Which matters most is not measured. Next: read the chip's temperature
+sensors, log them, and slow the GPU and processor down before they get hot. The Xiaomi 13 port has a thermal driver to start from.
+
 ### 28. Motion and light sensors
 
 No rotation, auto-brightness, proximity or compass. The sensors sit behind the audio DSP (ADSP). UniXNU's QcomQshSensors drives them on the Xiaomi 13 and can serve

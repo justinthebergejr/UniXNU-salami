@@ -3,6 +3,11 @@
 Goal: get the stock iOS 27 App Store past "Cannot Connect" so an authorized Apple account can acquire apps. Derived from
 brunostjohn's ios-on-switch-lmao (`drivers/SwitchFairPlay`, `drivers/SwitchAppleID`), which does the same on iPadOS 27.
 
+## What works signed out
+
+On the phone (CPH2451, iOS 27.0.1, 2026-12-31), without an Apple Account: Maps, News and iTunes load and work. Weather is not installed. The App Store itself
+was not checked again.
+
 ## Why it fails today
 
 The App Store needs two things salami did not provide:
