@@ -53,7 +53,7 @@ boot (paired with `idevicepair pair`), crash reports with `idevicecrashreport -e
 
 ## Next up (docs/known-issues.md)
 
-1. Image z is built (`~/salami-build/image-z/payload.img`, also the current payload) but not installed: `tools/deploy.sh --no-build`, without `SALAMI_DEFAULT`. Then test short taps in the test app (#8), and that Home Screen taps aren't doubled.
+1. Compare *Smoothness > Run all* on *iOS (12GB)* and *iOS (12GB) - old speed* (memory speed, fastest core, freed block cache; #6), then *old touch*. *NativeMetal graphics (test)* works and feels better (docs/development.md); check video, wallpapers and third-party apps on it. Also test short taps (#8), and that Home Screen taps aren't doubled.
    After that, the emoji key (#32).
 2. Sensors (#28), from `tools/pull-sensor-files.sh`.
 3. AirPods card (#26): read the distance limit sharingd sets.
